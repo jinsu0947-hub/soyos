@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>DongAh Currency</vendor>
+  <action id="kr.dongahcurrency.soyos.app-installer">
+    <description>Install an app from its official source</description>
+    <description xml:lang="ko">공식 배포처에서 앱 설치</description>
+    <message>Authentication is required to install an app.</message>
+    <message xml:lang="ko">프로그램을 설치하려면 이 컴퓨터의 비밀번호가 필요합니다.</message>
+    <icon_name>system-software-install</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/soyos/soyos-app-installer</annotate>
+  </action>
+</policyconfig>

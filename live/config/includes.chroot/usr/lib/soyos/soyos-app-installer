@@ -1,0 +1,95 @@
+#!/bin/sh
+# SOYOS 앱 설치기 — 관리자 권한(pkexec)으로 실행된다. soyos-welcome이 부른다.
+#
+#   soyos-app-installer claude      Claude 데스크톱 (Anthropic 공식 apt 저장소)
+#   soyos-app-installer minecraft   마인크래프트 런처 (Mojang 공식 tar.gz)
+#
+# 받는 주소와 서명 키 지문은 여기 고정해 두고, 인자로 바꿀 수 없게 한다.
+# 종료 코드: 0 성공, 2 잘못된 인자, 3 받은 파일 검증 실패, 그 밖 = 내려받기·설치 실패
+set -eu
+
+# https://code.claude.com/docs/en/desktop-linux
+CLAUDE_KEY_URL="https://downloads.claude.ai/claude-desktop/key.asc"
+CLAUDE_KEY_FPR="31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE"
+CLAUDE_REPO="https://downloads.claude.ai/claude-desktop/apt/stable"
+CLAUDE_KEYRING="/usr/share/keyrings/claude-desktop-archive-keyring.asc"
+
+# minecraft.net 다운로드 페이지의 "Other Linux" 판.
+# 공식 Minecraft.deb는 데비안 13에 없는 옛 패키지 이름(libgcc1 등)에 의존해 apt로 깔리지 않는다.
+MC_URL="https://launcher.mojang.com/download/Minecraft.tar.gz"
+MC_DIR="/opt/minecraft-launcher"
+
+APT_OPTS="-o DPkg::Lock::Timeout=300"
+
+TMP=$(mktemp -d)
+chmod 755 "$TMP"
+trap 'rm -rf "$TMP"' EXIT
+
+fetch() {
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$2" "$1"
+}
+
+install_claude() {
+    echo "Anthropic 서명 키를 받는 중…"
+    fetch "$CLAUDE_KEY_URL" "$TMP/key.asc"
+
+    mkdir -m 700 "$TMP/gnupg"
+    fpr=$(GNUPGHOME="$TMP/gnupg" gpg --batch --with-colons --show-keys "$TMP/key.asc" \
+          | awk -F: '$1 == "fpr" { print $10; exit }')
+    if [ "$fpr" != "$CLAUDE_KEY_FPR" ]; then
+        echo "서명 키 지문이 Anthropic이 공개한 값과 다릅니다: ${fpr:-없음}" >&2
+        exit 3
+    fi
+
+    install -m 0644 "$TMP/key.asc" "$CLAUDE_KEYRING"
+    echo "deb [arch=amd64,arm64 signed-by=$CLAUDE_KEYRING] $CLAUDE_REPO stable main" \
+        > /etc/apt/sources.list.d/claude-desktop.list
+
+    echo "패키지 목록을 새로 고치는 중…"
+    apt-get $APT_OPTS update
+    echo "Claude 데스크톱을 설치하는 중…"
+    DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS install -y claude-desktop
+}
+
+install_minecraft() {
+    echo "마인크래프트 런처를 받는 중…"
+    fetch "$MC_URL" "$TMP/Minecraft.tar.gz"
+    tar -xzf "$TMP/Minecraft.tar.gz" -C "$TMP"
+    if [ ! -f "$TMP/minecraft-launcher/minecraft-launcher" ]; then
+        echo "받은 파일 안에 런처가 없습니다." >&2
+        exit 3
+    fi
+
+    rm -rf "$MC_DIR"
+    mkdir -p "$(dirname "$MC_DIR")"
+    mv "$TMP/minecraft-launcher" "$MC_DIR"
+    chown -R root:root "$MC_DIR"
+    chmod 755 "$MC_DIR" "$MC_DIR/minecraft-launcher"
+    ln -sf "$MC_DIR/minecraft-launcher" /usr/local/bin/minecraft-launcher
+
+    mkdir -p /usr/local/share/applications
+    cat > /usr/local/share/applications/minecraft-launcher.desktop <<'EOF'
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Minecraft Launcher
+Name[ko]=마인크래프트 런처
+Comment=Official Minecraft Launcher
+Comment[ko]=마인크래프트 공식 런처
+Exec=minecraft-launcher
+Icon=applications-games
+Terminal=false
+Categories=Game;
+StartupWMClass=minecraft-launcher
+EOF
+}
+
+case "${1:-}" in
+    claude)    install_claude ;;
+    minecraft) install_minecraft ;;
+    *)
+        echo "사용법: $0 claude|minecraft" >&2
+        exit 2
+        ;;
+esac
+echo "설치를 마쳤습니다."

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=SOYOS 앱 설치 도우미 (첫 로그인)
+Comment=설치된 SOYOS에 처음 로그인했을 때 한 번 앱 설치 도우미를 엽니다
+Exec=soyos-welcome --first-run
+OnlyShowIn=XFCE;
+NoDisplay=true

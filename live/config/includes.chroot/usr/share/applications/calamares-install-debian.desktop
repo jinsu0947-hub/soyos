@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=SOYOS 설치하기
+GenericName=설치 프로그램
+Comment=이 컴퓨터에 SOYOS를 설치합니다
+Exec=calamares-install-debian
+Keywords=calamares;system;install;installer;설치;
+Icon=install-debian
+Terminal=false
+Categories=Qt;System;
+StartupWMClass=calamares
+StartupNotify=True

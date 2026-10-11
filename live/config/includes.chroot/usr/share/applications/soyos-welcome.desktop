@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=App Installer
+Name[ko]=앱 설치 도우미
+Comment=Install Claude and Minecraft from their official sources
+Comment[ko]=Claude, 마인크래프트를 공식 배포처에서 설치합니다
+Exec=soyos-welcome
+Icon=system-software-install
+Terminal=false
+Categories=System;Settings;
+Keywords=claude;minecraft;install;설치;클로드;마인크래프트;

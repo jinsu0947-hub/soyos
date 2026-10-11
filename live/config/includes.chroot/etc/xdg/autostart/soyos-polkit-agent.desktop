@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=SOYOS 권한 확인 창
+Comment=관리자 비밀번호를 묻는 창을 띄웁니다 (앱 설치 도우미·설치기에 필요)
+Exec=/usr/libexec/polkit-mate-authentication-agent-1
+OnlyShowIn=XFCE;
+NoDisplay=true

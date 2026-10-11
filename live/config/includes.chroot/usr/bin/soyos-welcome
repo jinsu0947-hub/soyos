@@ -1,0 +1,244 @@
+#!/usr/bin/python3
+"""SOYOS 앱 설치 도우미.
+
+ISO에 넣지 않은 프로그램(Claude 데스크톱, 마인크래프트 런처)을 공식 배포처에서
+버튼 한 번으로 받아 설치한다. 실제 설치는 /usr/lib/soyos/soyos-app-installer가
+관리자 권한으로 한다.
+
+  soyos-welcome               창을 연다 (메뉴에서 실행)
+  soyos-welcome --first-run   설치된 시스템에 처음 로그인했을 때 한 번만 연다
+"""
+import os
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+INSTALLER = "/usr/lib/soyos/soyos-app-installer"
+DONE_FLAG = os.path.join(GLib.get_user_config_dir(), "soyos", "welcome-done")
+
+# VISION.md 디자인: 평평함, 강조색 #FF8080, 강조색 위 글씨 #222222
+CSS = b"""
+.soyos-accent {
+    background-image: none;
+    background-color: #FF8080;
+    color: #222222;
+    border-radius: 0;
+    border-color: #FF8080;
+    box-shadow: none;
+    text-shadow: none;
+}
+.soyos-accent:hover { background-color: #FF9999; }
+.soyos-accent:disabled { background-color: #F0F0F0; color: #888888; }
+.soyos-source { color: #666666; }
+.soyos-error { color: #B00020; }
+"""
+
+
+def is_live():
+    if os.path.isdir("/run/live/medium"):
+        return True
+    try:
+        with open("/proc/cmdline") as f:
+            return "boot=live" in f.read().split()
+    except OSError:
+        return False
+
+
+def claude_installed():
+    r = subprocess.run(
+        ["dpkg-query", "-W", "-f=${Status}", "claude-desktop"],
+        capture_output=True, text=True,
+    )
+    return r.returncode == 0 and "install ok installed" in r.stdout
+
+
+def minecraft_installed():
+    return os.path.exists("/usr/local/bin/minecraft-launcher")
+
+
+APPS = [
+    {
+        "key": "claude",
+        "title": "Claude 데스크톱",
+        "desc": "Claude와 대화하고 Claude Code로 함께 코드를 짜는 공식 앱입니다.\n"
+                "리눅스판은 아직 베타입니다. 쓰려면 Claude 계정이 필요합니다.",
+        "source": "받는 곳: downloads.claude.ai (Anthropic 공식 저장소, 서명 확인)",
+        "installed": claude_installed,
+        "run": ["claude-desktop"],
+    },
+    {
+        "key": "minecraft",
+        "title": "마인크래프트 런처",
+        "desc": "마인크래프트 정품 런처입니다. 처음 실행하면 런처 본체를 더 받은 뒤\n"
+                "Microsoft 계정으로 로그인합니다.",
+        "source": "받는 곳: launcher.mojang.com (Mojang 공식)",
+        "installed": minecraft_installed,
+        "run": ["minecraft-launcher"],
+    },
+]
+
+ERRORS = {
+    126: "비밀번호 입력을 취소했습니다.",
+    127: "설치할 권한이 없습니다. 관리자 계정으로 로그인했는지 확인하세요.",
+    3: "받은 파일이 공식 배포처의 것인지 확인하지 못해 설치를 멈췄습니다.",
+}
+
+
+class AppRow(Gtk.Box):
+    def __init__(self, app, window):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        self.app = app
+        self.window = window
+        self.set_border_width(12)
+
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        title = Gtk.Label(xalign=0)
+        title.set_markup(f"<b><big>{GLib.markup_escape_text(app['title'])}</big></b>")
+        desc = Gtk.Label(label=app["desc"], xalign=0)
+        desc.set_line_wrap(True)
+        source = Gtk.Label(label=app["source"], xalign=0)
+        source.get_style_context().add_class("soyos-source")
+        self.status = Gtk.Label(xalign=0)
+        self.status.set_line_wrap(True)
+        self.status.set_selectable(True)
+        for w in (title, desc, source, self.status):
+            text.pack_start(w, False, False, 0)
+        self.pack_start(text, True, True, 0)
+
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        side.set_valign(Gtk.Align.CENTER)
+        self.spinner = Gtk.Spinner()
+        self.button = Gtk.Button()
+        self.button.set_size_request(120, 40)
+        self.button.get_style_context().add_class("soyos-accent")
+        self.button.connect("clicked", self.on_clicked)
+        side.pack_start(self.button, False, False, 0)
+        side.pack_start(self.spinner, False, False, 0)
+        self.pack_end(side, False, False, 0)
+
+        self.refresh()
+
+    def refresh(self):
+        self.button.set_label("실행" if self.app["installed"]() else "설치")
+
+    def on_clicked(self, _button):
+        if self.app["installed"]():
+            subprocess.Popen(self.app["run"], start_new_session=True)
+            return
+        self.button.set_sensitive(False)
+        self.button.set_label("설치 중…")
+        self.spinner.start()
+        self.set_status("인터넷에서 받는 중입니다. 몇 분 걸릴 수 있습니다.", error=False)
+        threading.Thread(target=self.install, daemon=True).start()
+
+    def install(self):
+        r = subprocess.run(
+            ["pkexec", INSTALLER, self.app["key"]],
+            capture_output=True, text=True,
+        )
+        GLib.idle_add(self.finish, r.returncode, r.stderr)
+
+    def finish(self, code, stderr):
+        self.spinner.stop()
+        self.button.set_sensitive(True)
+        self.refresh()
+        if code == 0:
+            self.set_status("설치했습니다. [실행]을 누르거나 시작 메뉴에서 여세요.", error=False)
+        else:
+            msg = ERRORS.get(code, "설치하지 못했습니다. 인터넷 연결을 확인하고 다시 눌러 보세요.")
+            detail = "\n".join(stderr.strip().splitlines()[-3:])
+            self.set_status(msg + (f"\n\n자세한 내용:\n{detail}" if detail else ""), error=True)
+        return False
+
+    def set_status(self, text, error):
+        self.status.set_text(text)
+        ctx = self.status.get_style_context()
+        if error:
+            ctx.add_class("soyos-error")
+        else:
+            ctx.remove_class("soyos-error")
+
+
+class Welcome(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="SOYOS 앱 설치 도우미")
+        self.set_default_size(640, -1)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_icon_name("system-software-install")
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_border_width(20)
+        self.add(box)
+
+        head = Gtk.Label(xalign=0)
+        head.set_markup("<big><b>SOYOS에 오신 것을 환영합니다</b></big>")
+        intro = Gtk.Label(
+            label="SOYOS에는 꼭 필요한 것만 들어 있습니다. 아래 프로그램은 필요할 때 "
+                  "버튼 한 번으로 공식 배포처에서 바로 받아 설치합니다. "
+                  "인터넷 연결과 이 컴퓨터의 비밀번호가 필요합니다.",
+            xalign=0,
+        )
+        intro.set_line_wrap(True)
+        box.pack_start(head, False, False, 0)
+        box.pack_start(intro, False, False, 0)
+
+        if is_live():
+            live = Gtk.Label(
+                label="지금은 USB로 켠 체험 모드입니다. 여기서 설치한 프로그램은 "
+                      "컴퓨터를 끄면 사라집니다. 먼저 바탕 화면의 [SOYOS 설치하기]로 "
+                      "SOYOS를 설치하세요.",
+                xalign=0,
+            )
+            live.set_line_wrap(True)
+            live.get_style_context().add_class("soyos-error")
+            box.pack_start(live, False, False, 0)
+
+        for app in APPS:
+            box.pack_start(Gtk.Separator(), False, False, 0)
+            box.pack_start(AppRow(app, self), False, False, 0)
+        box.pack_start(Gtk.Separator(), False, False, 0)
+
+        foot = Gtk.Label(
+            label="이 창은 나중에 시작 메뉴 → [앱 설치 도우미]에서 다시 열 수 있습니다.",
+            xalign=0,
+        )
+        foot.get_style_context().add_class("soyos-source")
+        close = Gtk.Button(label="닫기")
+        close.connect("clicked", lambda _b: self.close())
+        bottom = Gtk.Box(spacing=8)
+        bottom.pack_start(foot, True, True, 0)
+        bottom.pack_end(close, False, False, 0)
+        box.pack_start(bottom, False, False, 8)
+
+        self.connect("destroy", Gtk.main_quit)
+
+
+def mark_done():
+    os.makedirs(os.path.dirname(DONE_FLAG), exist_ok=True)
+    with open(DONE_FLAG, "w"):
+        pass
+
+
+def main():
+    if "--first-run" in sys.argv[1:]:
+        if is_live() or os.path.exists(DONE_FLAG):
+            return
+        mark_done()
+
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+    )
+    Welcome().show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

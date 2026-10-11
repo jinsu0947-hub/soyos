@@ -1,0 +1,90 @@
+# SOYOS ISO를 GitHub 서버에서 빌드해 Releases에 올린다.
+#
+# 돌리는 법 (리눅스 필요 없음):
+#   - GitHub 저장소 → Actions → "ISO 빌드" → Run workflow  → 시험판(pre-release)으로 올라감
+#   - 또는 v로 시작하는 태그(예: v0.1.0)를 올리면 정식 릴리스로 올라감
+name: ISO 빌드
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: iso-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      # 러너 기본 디스크에는 빌드에 쓸 자리가 넉넉하지 않아 쓰지 않는 도구를 지운다.
+      - name: 디스크 공간 확보
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune -af
+          df -h /
+
+      # live-build는 데비안 13 안에서 돌려야 결과가 데비안 13과 맞는다.
+      - name: ISO 빌드 (데비안 13 컨테이너 안에서)
+        run: |
+          docker run --rm --privileged \
+            -v "$PWD:/work" -w /work \
+            debian:trixie bash build/build-iso.sh
+
+      - name: 이름 정하기
+        id: meta
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag="$GITHUB_REF_NAME"; pre=false
+          else
+            tag="build-$(date -u +%Y%m%d)-$GITHUB_RUN_NUMBER"; pre=true
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "pre=$pre" >> "$GITHUB_OUTPUT"
+
+      # GitHub Releases는 파일 하나에 2 GiB까지만 받는다.
+      - name: 크기 확인·체크섬
+        run: |
+          cd out
+          iso="soyos-${{ steps.meta.outputs.tag }}-amd64.iso"
+          sudo mv soyos-amd64.iso "$iso"
+          size=$(stat -c %s "$iso")
+          echo "ISO 크기: $((size / 1024 / 1024)) MiB"
+          if [ "$size" -ge 2147483648 ]; then
+            echo "::error::ISO가 2 GiB를 넘어 Releases에 올릴 수 없습니다. 패키지를 덜어내야 합니다."
+            exit 1
+          fi
+          sha256sum "$iso" | sudo tee SHA256SUMS
+
+      - name: Releases에 올리기
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: SOYOS ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ steps.meta.outputs.pre }}
+          files: |
+            out/*.iso
+            out/SHA256SUMS
+          body: |
+            SOYOS 설치 이미지 (x86_64, 데비안 13 기반)
+
+            - `.iso` 파일을 받아 USB에 구우세요. 방법은 저장소의 README.md "ISO 받아서 USB 굽고 설치하는 법"에 있습니다.
+            - `SHA256SUMS`는 파일이 제대로 받아졌는지 확인하는 용도입니다.
+
+      # 실패했을 때 원인을 볼 수 있도록 빌드 기록을 남긴다.
+      - name: 빌드 기록 보관
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: out/build.log
+          if-no-files-found: ignore

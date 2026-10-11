@@ -1,0 +1,18 @@
+[Groups/0]
+# 그룹 이름
+Name=기본
+# 자판 배치
+Default Layout=kr-kr104
+# 기본 입력기
+DefaultIM=hangul
+
+[Groups/0/Items/0]
+Name=keyboard-kr-kr104
+Layout=
+
+[Groups/0/Items/1]
+Name=hangul
+Layout=
+
+[GroupOrder]
+0=기본

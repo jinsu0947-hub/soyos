@@ -1,0 +1,4 @@
+# 한/영 키(또는 오른쪽 Alt)와 Ctrl+Space로 한글·영문 전환
+[Hotkey/TriggerKeys]
+0=Hangul
+1=Control+space

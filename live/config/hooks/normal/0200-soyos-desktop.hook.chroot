@@ -1,0 +1,51 @@
+#!/bin/sh
+# 윈도 10처럼: 아래 작업 표시줄 + 윈도 키 단축키.
+set -e
+
+# 패널 배치. 패널은 xfconf 바탕값이 있으면 그대로 쓰고, 없으면 default.xml로 처음 설정을 만든다.
+# 어느 쪽으로 가도 같은 배치가 되도록 두 곳에 같은 파일을 둔다.
+mkdir -p /etc/xdg/xfce4/xfconf/xfce-perchannel-xml
+cp /etc/xdg/xfce4/panel/default.xml \
+   /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml
+
+# 단축키. libxfce4ui가 깔아 둔 기본 단축키 파일의 "default" 절에 윈도식 키를 더한다.
+# (파일을 통째로 바꾸면 Alt+Tab 같은 기존 단축키가 모두 사라지므로 더하기만 한다)
+python3 - <<'EOF'
+import sys
+import xml.etree.ElementTree as ET
+
+PATH = "/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-keyboard-shortcuts.xml"
+tree = ET.parse(PATH)
+root = tree.getroot()
+
+def default_section(channel_part):
+    for part in root.findall("property"):
+        if part.get("name") == channel_part:
+            for sec in part.findall("property"):
+                if sec.get("name") == "default":
+                    return sec
+    sys.exit(f"단축키 파일에 {channel_part}/default 절이 없습니다: {PATH}")
+
+def bind(section, key, value):
+    for old in section.findall("property"):
+        if old.get("name") == key:
+            section.remove(old)
+    ET.SubElement(section, "property", {"name": key, "type": "string", "value": value})
+
+commands = default_section("commands")
+bind(commands, "Super_L", "xfce4-popup-whiskermenu")          # 윈도 키: 시작 메뉴
+bind(commands, "<Super>e", "thunar")                          # 윈도+E: 파일 탐색기
+bind(commands, "<Super>l", "xflock4")                         # 윈도+L: 잠금
+bind(commands, "<Super>r", "xfce4-appfinder --collapsed")     # 윈도+R: 실행
+bind(commands, "<Primary><Shift>Escape", "xfce4-taskmanager") # Ctrl+Shift+Esc: 작업 관리자
+bind(commands, "Print", "xfce4-screenshooter")                # PrtSc: 화면 캡처
+
+xfwm4 = default_section("xfwm4")
+bind(xfwm4, "<Super>d", "show_desktop_key")      # 윈도+D: 바탕 화면 보기
+bind(xfwm4, "<Super>Left", "tile_left_key")      # 윈도+←: 왼쪽 절반
+bind(xfwm4, "<Super>Right", "tile_right_key")    # 윈도+→: 오른쪽 절반
+bind(xfwm4, "<Super>Up", "maximize_window_key")  # 윈도+↑: 최대화
+bind(xfwm4, "<Super>Down", "hide_window_key")    # 윈도+↓: 최소화
+
+tree.write(PATH, encoding="UTF-8", xml_declaration=True)
+EOF

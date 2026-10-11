@@ -1,0 +1,23 @@
+#!/bin/sh
+# 기본 언어 한국어, 시간대 Asia/Seoul, 자판 한국어(104키).
+# 라이브 부팅 인자(locales=, timezone=)와 별개로, 설치된 시스템의 바탕값도 맞춰 둔다.
+set -e
+
+sed -i -e 's/^# *\(ko_KR.UTF-8 UTF-8\)/\1/' \
+       -e 's/^# *\(en_US.UTF-8 UTF-8\)/\1/' /etc/locale.gen
+locale-gen
+update-locale LANG=ko_KR.UTF-8
+
+ln -sf /usr/share/zoneinfo/Asia/Seoul /etc/localtime
+echo Asia/Seoul > /etc/timezone
+
+cat > /etc/default/keyboard <<'EOF'
+XKBMODEL="pc105"
+XKBLAYOUT="kr"
+XKBVARIANT="kr104"
+XKBOPTIONS=""
+BACKSPACE="guess"
+EOF
+
+# Firefox가 시스템 언어(한국어)를 따르게 한다. 빈 값 = 운영체제 언어 사용.
+echo 'pref("intl.locale.requested", "");' >> /etc/firefox-esr/firefox-esr.js

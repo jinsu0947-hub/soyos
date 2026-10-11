@@ -1,0 +1,11 @@
+# ISO 안의 패키지 저장소(pool)에만 넣는 패키지. 라이브 시스템에는 깔리지 않는다.
+# 설치기(Calamares)가 설치 도중 인터넷 없이 여기서 부트로더를 꺼내 깐다.
+# (calamares-settings-debian의 calamares-bootloader-config / calamares-sources-media 참고)
+grub-pc
+grub-efi
+grub-efi-amd64
+grub-efi-amd64-signed
+shim-signed
+cryptsetup
+cryptsetup-initramfs
+keyutils

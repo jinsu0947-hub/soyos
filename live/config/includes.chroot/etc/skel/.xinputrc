@@ -1,0 +1,2 @@
+# im-config: 한글 입력기로 fcitx5를 쓴다.
+run_im fcitx5
