@@ -1,0 +1,6 @@
+# ISO 안의 패키지 저장소(pool)에만 넣는 패키지: 옛 BIOS용 부트로더.
+# BIOS로 켠 PC에서 설치기(calamares-bootloader-config)가 `apt-get install grub-pc`로 꺼내 깐다.
+# grub-pc는 grub-efi-amd64와 충돌하므로 installer.list.binary와 반드시 다른 파일에 둔다.
+# (live-build는 목록 파일마다 따로 내려받는다. 데비안 공식 live ISO도 둘을 하나씩 따로 받는다.)
+grub-pc
+grub-common

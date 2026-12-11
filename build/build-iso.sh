@@ -21,6 +21,7 @@ lb config \
   --architecture amd64 \
   --archive-areas "main non-free-firmware" \
   --binary-image iso-hybrid \
+  --bootloaders "syslinux grub-efi" \
   --debian-installer none \
   --firmware-chroot false \
   --firmware-binary false \

@@ -42,8 +42,9 @@ ISO는 GitHub 서버가 만들어 Releases에 올린다. **내 PC에서 리눅�
 1. 노트북을 끈 상태에서 USB를 꽂는다.
 2. 전원을 켜자마자 **부팅 메뉴 키**를 여러 번 누른다. 제조사마다 다르다.
    흔히 **F12, F10, F9, F11, Esc** 중 하나다. 모르겠으면 "노트북 모델명 + 부팅 메뉴 키"로 찾는다.
-3. 목록에서 USB 이름(또는 `UEFI: …USB…`)을 고른다.
-4. SOYOS 부팅 메뉴가 나오면 첫 줄 그대로 엔터(또는 잠시 기다리면 자동 시작).
+3. 목록에서 USB 이름(또는 `UEFI: …USB…`)을 고른다. 옛 BIOS 컴퓨터와 UEFI 컴퓨터 모두 같은 USB로 된다.
+4. 부팅 메뉴가 나오면 첫 줄 **Live system (amd64)** 에서 엔터. (기다려도 저절로 시작하지 않는다.
+   메뉴 화면의 로고·글자는 아직 데비안 것이다.)
 5. 잠시 뒤 SOYOS 바탕 화면이 나온다. 이것은 **체험 모드**다. 여기서 해 보는 것은 끄면 사라진다.
 
 > 부팅 메뉴에 USB가 안 보이면: 바이오스 설정(흔히 F2 또는 Del)에서 "Boot" 항목의 USB 부팅을 켠다.
@@ -112,7 +113,11 @@ ISO는 GitHub 서버가 만들어 Releases에 올린다. **내 PC에서 리눅�
   git tag v0.1.0
   git push origin v0.1.0
   ```
-- **실패하면:** Actions의 그 실행 화면 아래 **Artifacts → build-log**를 받아 전달하면 원인을 볼 수 있다.
+- **부팅 시험:** ISO를 만든 뒤 GitHub 서버가 가상 PC(QEMU)로 **옛 BIOS·UEFI × USB·CD 네 가지**로 켜 본다.
+  하나라도 부팅 메뉴나 라이브 시스템까지 가지 못하면 빌드가 실패하고 Releases에 올리지 않는다.
+  각 시험의 화면 사진은 **Artifacts → boot-test**에 남는다(설치 과정은 시험하지 않는다).
+- **실패하면:** Actions의 그 실행 화면 아래 **Artifacts → build-log**(빌드 실패)나 **boot-test**(부팅 시험 실패)를
+  받아 전달하면 원인을 볼 수 있다.
 
 ---
 
@@ -153,11 +158,42 @@ ISO는 GitHub 서버가 만들어 Releases에 올린다. **내 PC에서 리눅�
 - 글꼴 **Noto Sans CJK KR**를 화면 기본·고정폭 글꼴로 지정하고, 다른 프로그램도 한글을 이 글꼴로 그리게 했다.
 - Firefox는 한국어 언어 팩을 넣고 시스템 언어를 따르게 했다.
 
+### 부팅: 옛 BIOS와 UEFI를 한 ISO로
+
+데비안 13 공식 라이브 ISO(Calamares판)와 같은 방식이다. 2026-12-11에 공식 소스로 확인했다:
+`live-build`(공식 이미지를 만드는 `test/rebuild.sh`, `functions/configuration.sh`, `scripts/build/binary_package-lists`,
+`scripts/build/installer_debian-installer`), `calamares-settings-debian` 13.0.13(데비안 13에 든 판)의
+`helpers/calamares-bootloader-config`·`helpers/calamares-sources-media`, Calamares 3.3.14의 파티션 코드,
+그리고 공식 `debian-live-13.8.0-amd64-xfce.iso`의 파일 목록(`.contents`)·빌드 기록(`.log`).
+
+- **USB·DVD로 켤 때(라이브):** live-build의 amd64 기본값 그대로, 옛 BIOS는 **ISOLINUX(syslinux)**,
+  UEFI는 **GRUB(grub-efi, 서명된 shim 포함)** 가 맡는다. 공식 ISO도 같다(`--bootloaders`를 주지 않아 기본값).
+  SOYOS는 기본값이 바뀌어도 흔들리지 않게 `--bootloaders "syslinux grub-efi"`로 적어 두었다.
+  ISO는 `iso-hybrid`라 USB에 DD로 구워도, DVD로 구워도 양쪽 방식으로 켜진다.
+- **설치된 시스템의 부트로더:** 설치기(Calamares)가 설치 도중 **지금 켜진 방식을 보고** 하나만 깐다.
+  데비안 설정의 `calamares-bootloader-config`가 `/sys/firmware/efi/efivars`가 있으면 `apt-get install grub-efi`,
+  없으면 `apt-get install grub-pc`를 한다. 인터넷 없이 되도록 `calamares-sources-media`가
+  USB 안의 패키지 저장소(`pool`)를 설치 대상의 apt 저장소로 잠시 붙인다.
+  그래서 USB를 UEFI로 켜고 설치하면 UEFI용, 옛 BIOS로 켜고 설치하면 BIOS용으로 깔린다.
+- **pool에 둘 다 담기:** `grub-pc`와 `grub-efi-amd64`는 서로 충돌하는 패키지라 apt 한 번으로 함께 받을 수 없다
+  (2026-10-11 첫 빌드가 이것으로 깨졌다). 공식 이미지는 이 패키지들을 "충돌할 수 있으니 하나씩 따로" 받는다.
+  SOYOS는 데비안 설치기(debian-installer)를 넣지 않아 그 단계를 쓰지 않으므로, 같은 효과를 내려고
+  **목록 파일을 둘로 나눴다**: live-build의 `binary_package-lists`는 `*.list.binary` 파일마다 apt를 따로 돌린다.
+  `installer.list.binary`(UEFI용·공통)와 `installer-bios.list.binary`(grub-pc). 패키지 이름은 공식 live-build가
+  Calamares용으로 담는 목록을 따랐다.
+- **파티션:** 손대지 않았다. Calamares는 "디스크 지우기"에서 UEFI면 GPT+EFI 파티션, 옛 BIOS면 MBR(msdos) 표를 만들어
+  각 부트로더가 그대로 깔린다.
+- 64비트(x86_64) 전용이다. 공식 ISO처럼 UEFI 시동 파일은 64비트용(`bootx64.efi`)만 들어가므로, 32비트 UEFI 펌웨어(일부 옛 태블릿)는 지원하지 않는다.
+- 빌드 끝의 **부팅 시험**(`build/boot-test.py`): 가상 PC를 SeaBIOS(옛 BIOS)·OVMF(UEFI)로, ISO를 USB 메모리·CD로
+  붙여 네 번 켠다. ① 화면을 찍어 글자 인식(tesseract)으로 부팅 메뉴의 "Live system" 줄을 찾고,
+  ② 엔터를 눌러 라이브 시스템이 네트워크를 켜는지(가상 랜에 DHCP 요청이 나오는지) 본다. ISO에 시험용 장치를
+  넣지 않으려고 이 방법을 골랐다. 설치 과정(Calamares 클릭)과 설치 후 재부팅은 자동화하지 않았다(ROADMAP.md).
+
 ### 설치기: Calamares
 
 - 그래픽 설치기로, 초보자가 마우스로만 끝낼 수 있다. 데비안 공식 라이브 ISO도 이것을 쓴다.
 - 데비안 설정(`calamares-settings-debian`)을 그대로 쓰고, 지역 기본값만 미국/뉴욕 → **아시아/서울**로 바꿨다.
-  설치 도중 인터넷 없이 부트로더를 깔 수 있도록 GRUB 패키지를 ISO 안에 담았다.
+  설치 도중 인터넷 없이 부트로더를 깔 수 있도록 GRUB 패키지(BIOS용·UEFI용 모두)를 ISO 안에 담았다.
 - 텍스트 방식 데비안 설치기(debian-installer)는 넣지 않았다. 두 설치기가 있으면 초보자가 헷갈린다.
 
 ### 펌웨어: 노트북용 비자유 펌웨어 포함
@@ -217,10 +253,12 @@ ISO는 GitHub 서버가 만들어 Releases에 올린다. **내 PC에서 리눅�
 ```
 .github/workflows/build-iso.yml   GitHub에서 ISO를 만들고 Releases에 올리는 순서
 build/build-iso.sh                데비안 13 컨테이너 안에서 실제로 빌드하는 스크립트 (lb config 옵션이 여기)
+build/boot-test.py                만든 ISO를 QEMU로 BIOS·UEFI 부팅 시험
 live/config/
   package-lists/
     soyos.list.chroot             ISO에 깔리는 패키지
-    installer.list.binary         설치기가 쓸 부트로더 패키지 (ISO 안 저장소에만)
+    installer.list.binary         설치기가 쓸 UEFI용 부트로더 패키지 (ISO 안 저장소에만)
+    installer-bios.list.binary    설치기가 쓸 옛 BIOS용 부트로더 grub-pc (따로 둬야 충돌하지 않음)
   hooks/normal/
     0100-soyos-locale…            한국어·서울·자판·Firefox 언어
     0200-soyos-desktop…           작업 표시줄 배치 적용, 윈도식 단축키

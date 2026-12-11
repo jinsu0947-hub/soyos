@@ -34,10 +34,49 @@ jobs:
 
       # live-build는 데비안 13 안에서 돌려야 결과가 데비안 13과 맞는다.
       - name: ISO 빌드 (데비안 13 컨테이너 안에서)
+        id: build
         run: |
           docker run --rm --privileged \
             -v "$PWD:/work" -w /work \
             debian:trixie bash build/build-iso.sh
+
+      # 만든 ISO를 QEMU로 켜 본다. 하나라도 실패하면 Releases에 올리지 않는다.
+      # 옛 BIOS(SeaBIOS)·UEFI(OVMF) × USB 메모리(DD로 구운 것)·CD, 네 가지.
+      # 판정 방법은 build/boot-test.py 맨 위 설명에 있다.
+      - name: 부팅 시험 준비 (QEMU)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q qemu-system-x86 ovmf tesseract-ocr imagemagick
+          # 러너의 KVM을 쓸 수 있게 한다(없으면 느린 에뮬레이션으로 돈다).
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+              | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+          fi
+          ls -l /dev/kvm || true
+
+      - name: 부팅 시험 — BIOS, USB
+        run: python3 build/boot-test.py --iso out/soyos-amd64.iso --firmware bios --media usb --out boot-test
+      - name: 부팅 시험 — UEFI, USB
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 build/boot-test.py --iso out/soyos-amd64.iso --firmware uefi --media usb --out boot-test
+      - name: 부팅 시험 — BIOS, CD
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 build/boot-test.py --iso out/soyos-amd64.iso --firmware bios --media cd --out boot-test
+      - name: 부팅 시험 — UEFI, CD
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 build/boot-test.py --iso out/soyos-amd64.iso --firmware uefi --media cd --out boot-test
+
+      - name: 부팅 시험 화면 보관
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-test
+          path: |
+            boot-test/*/*.png
+            boot-test/*/*.log
+          if-no-files-found: ignore
 
       - name: 이름 정하기
         id: meta
