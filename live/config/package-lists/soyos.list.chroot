@@ -70,6 +70,13 @@ amd64-microcode
 pciutils
 usbutils
 
+# --- 윈도와 함께 쓰기 ---
+# os-prober: 설치기가 "윈도 옆에 설치"를 보여 주고, 설치된 GRUB이 부팅 메뉴에 윈도를 넣을 때 쓴다.
+#   calamares의 의존으로 이미 들어오지만, 설치된 시스템에 꼭 남아야 하므로 이름을 적어 둔다.
+# ntfs-3g: os-prober가 윈도(NTFS) 칸을 열 때 가장 먼저 쓰는 도구(없으면 커널 드라이버에만 기댄다).
+os-prober
+ntfs-3g
+
 # --- 보안 업데이트 자동 설치 ---
 unattended-upgrades
 

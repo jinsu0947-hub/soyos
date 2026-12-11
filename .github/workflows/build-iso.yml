@@ -46,7 +46,7 @@ jobs:
       - name: 부팅 시험 준비 (QEMU)
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q qemu-system-x86 ovmf tesseract-ocr imagemagick xorriso
+          sudo apt-get install -y -q qemu-system-x86 ovmf tesseract-ocr imagemagick xorriso ntfs-3g
           # 러너의 KVM을 쓸 수 있게 한다(없으면 느린 에뮬레이션으로 돈다).
           if [ -e /dev/kvm ]; then
             echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
@@ -76,6 +76,19 @@ jobs:
         run: >-
           python3 build/boot-test.py --iso out/soyos-amd64.iso --firmware uefi --media usb
           --out boot-test --name always-on --guest-test build/guest-tests/always-on
+
+      # 윈도7이 깔린 옛 BIOS(MBR) PC처럼 꾸민 가짜 디스크를 붙여 ISO 안에서 시험한다: os-prober가 윈도7을 찾는지,
+      # 설치기의 부트로더 단계 뒤 GRUB에 윈도 탐색이 켜져 있고 MBR에 GRUB이 깔리는지, ROADMAP.md의 복구 명령이 되는지,
+      # 끝으로 그 디스크만으로 켜서 GRUB 메뉴에 "Windows 7"이 보이는지. 무엇을 보는지는
+      # build/guest-tests/dual-boot/test.py 맨 위에 있다. 실패하면 Releases에 올리지 않는다.
+      - name: 윈도7 함께 쓰기 시험 (ISO 안에서, BIOS·USB, 가짜 윈도7 디스크)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          python3 build/fake-windows7-disk.py win7-test.img
+          python3 build/boot-test.py --iso out/soyos-amd64.iso --firmware bios --media usb \
+            --out boot-test --name dual-boot --guest-test build/guest-tests/dual-boot --guest-extra ROADMAP.md \
+            --disk win7-test.img --disk-menu 'Windows\s*7' --guest-timeout 2700
+          rm -f win7-test.img
 
       - name: 부팅 시험 화면 보관
         if: always()

@@ -165,6 +165,46 @@ BARI(`jinsu0947-hub/bari` PR 10)가 짐작해 쓴 형식 — `watch.d/bari.conf`
 - 지금도 Calamares의 "다른 운영체제 옆에 설치"는 데비안 기본 그대로 동작한다.
   SOYOS가 이 기능을 **만들었다고 말하지 않을 뿐**이다.
 
+#### 이미 윈도7이 있는 옛 BIOS(MBR) PC — 확인한 것 (2026-12-11)
+
+- **ISO에 os-prober·ntfs-3g:** os-prober는 `calamares`의 의존으로 들어오고, 설치된 시스템에 꼭 남아야 해서
+  `soyos.list.chroot`에 이름을 적었다. ntfs-3g는 os-prober가 NTFS 칸을 열 때 가장 먼저 쓰는 도구라 더했다.
+- **윈도 탐색 켜짐:** 데비안 13의 GRUB은 기본으로 윈도 탐색을 끈다(`grub2/enable_os_prober` 기본 false →
+  `/etc/default/grub`에 `#GRUB_DISABLE_OS_PROBER=false`). 설치기 단계 `bootloader-config`(데비안 도우미
+  `calamares-bootloader-config`)가 그 줄의 `#`을 떼어 켜고, 뒤의 `grubcfg` 단계는 이 줄을 건드리지 않는다.
+  SOYOS가 따로 고칠 것은 없었다.
+- **부트로더 자리:** 옛 BIOS에서 Calamares 파티션 화면은 부트로더 자리를 **고른 디스크의 MBR**(윈도가 있는 디스크 하나뿐이면
+  `/dev/sda`)로 정하고(Calamares 3.3.14 `ChoicePage.cpp`), `bootloader` 단계가 `grub-install --target=i386-pc` 그 디스크를 한다.
+  "직접 나누기"에서는 화면 아래 "부트로더 설치 위치"에서 바꿀 수 있다.
+- **빌드마다 자동 시험**(`build/guest-tests/dual-boot`): 가짜 윈도7 디스크(`build/fake-windows7-disk.py`,
+  MBR·NTFS "System Reserved"에 bootmgr·BCD)를 붙여 옛 BIOS·USB로 켜고, 체험 모드에서 os-prober가 윈도7을 찾는지,
+  빈 자리에 설치기의 부트로더 단계들을 같은 순서·같은 코드로 돌린 뒤 `GRUB_DISABLE_OS_PROBER=false`·grub.cfg의
+  "Windows 7"·MBR의 GRUB을 본다. 아래 복구 명령도 그대로 돌려 보고, 끝으로 그 디스크만으로 켜서 GRUB 메뉴에
+  "Windows 7"이 보이는지 화면으로 확인한다. Calamares 화면 클릭과 진짜 윈도 부팅은 시험하지 않는다.
+- **실제 PC에서 볼 것:** 진짜 윈도7이 메뉴에서 켜지는지, 디스크가 둘인 PC에서 부트로더 자리가 맞는지.
+  UEFI로 깐 윈도는 os-prober가 EFI 칸에서 따로 찾는다(이 시험은 옛 BIOS만).
+
+#### 설치 뒤 윈도가 부팅 메뉴에 안 보일 때 — 체험 모드 USB로 복구
+
+SOYOS USB로 켜서 [체험하기] → 터미널(Ctrl+Alt+T)에서. 먼저 `lsblk -f`로 SOYOS 칸(ext4)과 윈도 디스크를 확인하고
+아래 `/dev/sda3`(SOYOS 칸)·`/dev/sda`(윈도가 있는 디스크)를 바꿔 넣는다. USB로 켜면 USB가 `/dev/sda`가 되기도 한다.
+
+<!-- 윈도 복구 명령 시작 -->
+```sh
+sudo mount /dev/sda3 /mnt
+for d in dev proc sys run; do sudo mount --bind /$d /mnt/$d; done
+sudo chroot /mnt sed -i 's/^#*GRUB_DISABLE_OS_PROBER=.*/GRUB_DISABLE_OS_PROBER=false/' /etc/default/grub
+sudo chroot /mnt sh -c 'grep -q "^GRUB_DISABLE_OS_PROBER=false" /etc/default/grub || echo GRUB_DISABLE_OS_PROBER=false >> /etc/default/grub'
+sudo chroot /mnt grub-install --target=i386-pc /dev/sda
+sudo chroot /mnt update-grub
+for d in run sys proc dev; do sudo umount /mnt/$d; done; sudo umount /mnt
+```
+<!-- 윈도 복구 명령 끝 -->
+
+- `update-grub` 출력에 `Found Windows 7 ... on /dev/sda1`이 나오면 된 것이다. USB를 빼고 다시 켠다.
+- UEFI로 설치한 PC는 `grub-install` 줄만 빼고 돌린다(UEFI에서는 MBR을 쓰지 않는다).
+- 이 명령은 빌드마다 `build/guest-tests/dual-boot`가 ROADMAP.md에서 그대로 꺼내 돌려 본다. 고치면 시험도 함께 돈다.
+
 ## 첫 ISO에서 드러난 남은 일
 
 - **첫 빌드 확인.** 2026-12-11에 가상 PC(QEMU)로 BIOS·UEFI 부팅과 설치까지는 확인했다(아래). 실제 노트북에서 확인할 것:

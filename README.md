@@ -127,6 +127,9 @@ ISO는 GitHub 서버가 만들어 Releases에 올린다. **내 PC에서 리눅�
 - **상시 가동 도우미 시험:** 이어서 같은 ISO를 한 번 더 켜고, 그 안에서 도우미의 적용 → 점검표 → 되돌리기,
   설치기 질문·적용 단계, 기본 방화벽·자동 업데이트, Tailscale 설치를 자동으로 돌린다(ROADMAP.md "자동 시험").
   기록은 **Artifacts → boot-test → always-on**의 `guest-test.log`·`guest.png`.
+- **윈도7 함께 쓰기 시험:** 윈도7이 깔린 옛 BIOS(MBR) PC처럼 꾸민 가짜 디스크를 붙여 ISO를 켜고, 윈도를 찾는지,
+  설치기의 부트로더 단계 뒤 부팅 메뉴(GRUB)에 "Windows 7"이 들어가는지, 복구 명령이 되는지 본다(ROADMAP.md
+  "[윈도 함께 깔기]"). 기록은 **Artifacts → boot-test → dual-boot**의 `guest-test.log`·`disk-menu.png`.
 - **실패하면:** Actions의 그 실행 화면 아래 **Artifacts → build-log**(빌드 실패)나 **boot-test**(부팅 시험 실패)를
   받아 전달하면 원인을 볼 수 있다.
 
@@ -199,6 +202,10 @@ ISO는 GitHub 서버가 만들어 Releases에 올린다. **내 PC에서 리눅�
   붙여 네 번 켠다. ① 화면을 찍어 글자 인식(tesseract)으로 부팅 메뉴의 "Live system" 줄을 찾고,
   ② 엔터를 눌러 라이브 시스템이 네트워크를 켜는지(가상 랜에 DHCP 요청이 나오는지) 본다. ISO에 시험용 장치를
   넣지 않으려고 이 방법을 골랐다. 설치 과정(Calamares 클릭)과 설치 후 재부팅은 자동화하지 않았다(ROADMAP.md).
+- **이미 윈도가 있는 PC:** 데비안 기본 그대로 윈도가 부팅 메뉴에 들어간다. 설치기 단계 `bootloader-config`가
+  데비안 13 GRUB의 꺼진 윈도 탐색(`GRUB_DISABLE_OS_PROBER`)을 켜고, 옛 BIOS에서는 고른 디스크의 MBR에 GRUB을 깐다.
+  SOYOS는 os-prober(윈도 찾기)와 ntfs-3g(윈도 칸 열기)를 패키지 목록에 이름으로 적어 설치된 시스템에 꼭 남게 했다.
+  확인한 근거·시험·복구 명령은 ROADMAP.md "[윈도 함께 깔기]".
 
 ### 설치기: Calamares
 
@@ -306,4 +313,6 @@ live/config/
     usr/lib/calamares/modules/soyos-always-on/   설치 직후 적용 단계 (실패해도 설치 계속)
     etc/apt/apt.conf.d/51soyos-security-only    자동 업데이트는 보안 저장소만
 build/guest-tests/always-on/      부팅한 ISO 안에서 도는 상시 가동 도우미 시험
+build/guest-tests/dual-boot/      부팅한 ISO 안에서 도는 윈도7 함께 쓰기 시험
+build/fake-windows7-disk.py       그 시험에 붙이는 가짜 윈도7 디스크(MBR·NTFS)를 만든다
 ```

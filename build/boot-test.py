@@ -17,6 +17,10 @@ GitHub Actions(우분투 러너)가 ISO를 만든 뒤 부른다. 한 번 실행�
          sudo mount -o ro -L SOYOSTEST /mnt && sudo sh /mnt/run.sh
      시험은 결과를 직렬 포트로 내보내고, 여기서는 serial.log에서 "SOYOS-TEST-RESULT: PASS"를 기다린다.
      ISO에는 시험용 장치를 넣지 않는다. (상시 가동 도우미 시험: build/guest-tests/always-on)
+     --guest-extra 파일은 시험용 CD에 함께 넣는다(예: ROADMAP.md의 명령을 그대로 돌려 볼 때).
+  5. (--disk와 --disk-menu를 주었을 때만) 4단계가 통과하면 끄고, ISO 없이 그 디스크만으로 다시 켜서
+     부팅 메뉴(GRUB)에 --disk-menu 글자가 보이는지 본다. (윈도 같이 쓰기 시험: build/guest-tests/dual-boot,
+     디스크는 build/fake-windows7-disk.py로 만든다. 디스크는 일련번호 SOYOSWIN7인 SATA 디스크로 붙는다.)
 화면 사진(menu.png, desktop.png 또는 final.png, guest.png)과 QEMU·직렬 기록은 --out 폴더에 남긴다.
 """
 import argparse
@@ -124,9 +128,15 @@ def serial_text(path):
         return ""
 
 
-def make_guest_cd(src, dst):
-    subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-V", "SOYOSTEST", "-r", "-J", "-o", dst, src],
+def make_guest_cd(src, dst, extras=()):
+    tree = dst + ".d"
+    shutil.rmtree(tree, ignore_errors=True)
+    shutil.copytree(src, tree)
+    for f in extras:
+        shutil.copy(f, tree)
+    subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-V", "SOYOSTEST", "-r", "-J", "-o", dst, tree],
                    check=True)
+    shutil.rmtree(tree)
 
 
 def dhcp_from_guest(pcap):
@@ -226,6 +236,62 @@ def guest_stage(qmp, proc, serial, timeout, screenshot, out):
     raise RuntimeError(f"ISO 안 시험이 {timeout}초 안에 끝나지 않았습니다. guest.png를 보세요.")
 
 
+def firmware_args(firmware, out):
+    if firmware != "uefi":
+        return []
+    vars_copy = os.path.join(out, "OVMF_VARS.fd")
+    shutil.copy(OVMF_VARS, vars_copy)
+    return ["-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
+            "-drive", f"if=pflash,format=raw,file={vars_copy}"]
+
+
+def disk_args(disk, bootindex=None):
+    dev = "ide-hd,drive=hd0,serial=SOYOSWIN7" + (f",bootindex={bootindex}" if bootindex is not None else "")
+    return ["-drive", f"file={disk},format=raw,if=none,id=hd0", "-device", dev]
+
+
+def disk_menu_stage(disk, firmware, want, out, kvm):
+    """5단계: ISO 없이 디스크만으로 켜서 부팅 메뉴에 want(정규식) 글자가 보이는지 본다."""
+    qmp_path = os.path.join(out, "qmp-disk.sock")
+    cmd = ["qemu-system-x86_64", "-machine", "q35,accel=kvm:tcg", "-m", "2048", "-smp", "2",
+           "-display", "none", "-vga", "std", "-qmp", f"unix:{qmp_path},server=on,wait=off",
+           "-nic", "none"] + (["-cpu", "host"] if kvm else []) + firmware_args(firmware, out) + disk_args(disk, 0)
+    log("QEMU(디스크만): " + " ".join(cmd))
+    qlog = open(os.path.join(out, "qemu-disk.log"), "w")
+    proc = subprocess.Popen(cmd, stdout=qlog, stderr=subprocess.STDOUT)
+    shot = os.path.join(out, "screen.png")
+    try:
+        qmp = QMP(qmp_path)
+        start, text, timeout = time.time(), "", (120 if kvm else 600)
+        while time.time() - start < timeout:
+            # 메뉴의 시간 제한(몇 초)이 지나 그냥 켜지지 않게, 위 화살표를 눌러 세운다(BIOS 화면에서는 아무 일 없음).
+            press(qmp, "up")
+            time.sleep(1)
+            if proc.poll() is not None:
+                raise RuntimeError("QEMU가 먼저 꺼졌습니다. qemu-disk.log를 보세요.")
+            qmp.cmd("screendump", filename=os.path.abspath(shot), format="png")
+            text = ocr(shot)
+            if re.search(want, text, re.IGNORECASE):
+                break
+        else:
+            shutil.copy(shot, os.path.join(out, "disk-menu.png"))
+            log("마지막 화면에서 읽은 글자:\n" + text.strip())
+            raise RuntimeError(f"디스크로 켠 부팅 메뉴에 {want!r}가 {timeout}초 안에 보이지 않았습니다. "
+                               "disk-menu.png를 보세요.")
+        time.sleep(2)
+        qmp.cmd("screendump", filename=os.path.abspath(shot), format="png")
+        shutil.copy(shot, os.path.join(out, "disk-menu.png"))
+        log("5단계 통과: 디스크로 켠 부팅 메뉴에서 읽은 글자:\n" + "\n".join(l for l in text.splitlines() if l.strip()))
+    finally:
+        proc.kill()
+        proc.wait()
+        for f in (shot, qmp_path):
+            try:
+                os.remove(f)
+            except FileNotFoundError:
+                pass
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--iso", required=True)
@@ -238,6 +304,9 @@ def main():
     ap.add_argument("--guest-test", help="ISO 안에서 돌릴 시험 폴더(run.sh가 있어야 함)")
     ap.add_argument("--guest-timeout", type=int, default=1500, help="ISO 안 시험 시간 한도(초)")
     ap.add_argument("--name", help="결과 폴더 이름(기본: 펌웨어-매체)")
+    ap.add_argument("--guest-extra", action="append", default=[], help="시험용 CD에 함께 넣을 파일")
+    ap.add_argument("--disk", help="함께 붙일 하드 디스크(raw). 시험이 쓰므로 원본이 바뀐다")
+    ap.add_argument("--disk-menu", help="4단계 뒤 디스크만으로 켜서 부팅 메뉴에 보여야 할 글자(정규식)")
     a = ap.parse_args()
 
     name = a.name or f"{a.firmware}-{a.media}"
@@ -261,11 +330,9 @@ def main():
            "-object", f"filter-dump,id=f0,netdev=n0,file={pcap}"]
     if kvm:
         cmd += ["-cpu", "host"]
-    if a.firmware == "uefi":
-        vars_copy = os.path.join(out, "OVMF_VARS.fd")
-        shutil.copy(OVMF_VARS, vars_copy)
-        cmd += ["-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
-                "-drive", f"if=pflash,format=raw,file={vars_copy}"]
+    cmd += firmware_args(a.firmware, out)
+    if a.disk:
+        cmd += disk_args(a.disk)
     if a.media == "usb":
         cmd += ["-device", "qemu-xhci,id=xhci",
                 "-drive", f"file={a.iso},format=raw,if=none,id=stick,snapshot=on",
@@ -276,7 +343,7 @@ def main():
     serial = os.path.join(out, "serial.log")
     if a.guest_test:
         guest_cd = os.path.join(out, "guest-test.iso")
-        make_guest_cd(a.guest_test, guest_cd)
+        make_guest_cd(a.guest_test, guest_cd, a.guest_extra)
         cmd += ["-drive", f"file={guest_cd},media=cdrom,readonly=on,if=none,id=gt",
                 "-device", "ide-cd,drive=gt"]
 
@@ -344,6 +411,10 @@ def main():
 
         if a.guest_test:
             guest_stage(qmp, proc, serial, a.guest_timeout, screenshot, out)
+        if a.disk and a.disk_menu:
+            proc.kill()
+            proc.wait()
+            disk_menu_stage(a.disk, a.firmware, a.disk_menu, out, kvm)
         ok = True
     except Exception as e:  # noqa: BLE001
         log(f"실패 ({name}): {e}")
