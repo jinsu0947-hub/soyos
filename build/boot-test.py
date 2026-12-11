@@ -246,7 +246,8 @@ def firmware_args(firmware, out):
 
 
 def disk_args(disk, bootindex=None):
-    dev = "ide-hd,drive=hd0,serial=SOYOSWIN7" + (f",bootindex={bootindex}" if bootindex is not None else "")
+    # q35의 SATA(AHCI) 포트는 장치 하나씩이다. 시험용 CD가 비어 있는 첫 포트를 쓰므로 디스크는 3번(ide.2)에 둔다.
+    dev = "ide-hd,drive=hd0,bus=ide.2,serial=SOYOSWIN7" + (f",bootindex={bootindex}" if bootindex is not None else "")
     return ["-drive", f"file={disk},format=raw,if=none,id=hd0", "-device", dev]
 
 
