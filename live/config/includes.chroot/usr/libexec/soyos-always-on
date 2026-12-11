@@ -751,7 +751,7 @@ def check(item):
         if read_text(SLEEP_CONF) != SLEEP_TEXT:
             return row(item, "fail", "", f"{SLEEP_CONF}가 없거나 내용이 다릅니다.")
         eff = sleep_effective()
-        if eff not in (None, "na"):
+        if eff not in (None, "no", "na"):     # 설정으로 막으면 logind는 "no"를 돌려준다
             return row(item, "fail", "", f"절전이 아직 가능합니다(CanSuspend={eff}).")
         return row(item, "ok", "절전·최대 절전을 막음 (화면은 꺼질 수 있음)")
     if item == "temp":

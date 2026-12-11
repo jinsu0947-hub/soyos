@@ -275,12 +275,12 @@ def main():
         assert loose_trace_check(), "적용했는데 흔적이 보이지 않음"
         assert st["trace"] == ["lid", "sleep", "temp"]
 
-    @step("절전이 정말 막혔는지 (CanSuspend=na, systemctl suspend 거절)")
+    @step("절전이 정말 막혔는지 (CanSuspend=no, systemctl suspend 거절)")
     def _():
         r = sh(["busctl", "call", "org.freedesktop.login1", "/org/freedesktop/login1",
                 "org.freedesktop.login1.Manager", "CanSuspend"])
         log(f"CanSuspend → {r.stdout.strip()}")
-        assert r.stdout.strip() == 's "na"', r.stdout
+        assert r.stdout.strip() in ('s "no"', 's "na"'), r.stdout   # 설정으로 막으면 "no"(2026-12-11 확인)
         r = sh(["systemctl", "suspend"], timeout=60)
         log(f"systemctl suspend → {r.returncode} {r.stderr.strip()}")
         assert r.returncode != 0, "절전 요청이 받아들여졌음"
