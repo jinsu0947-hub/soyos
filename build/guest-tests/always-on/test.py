@@ -5,29 +5,31 @@ boot-test.py --guest-test 가 시험용 CD(이 폴더)를 붙여 켜고, 바탕 
 줄마다 직렬 포트(/dev/ttyS0)에도 써서 바깥이 serial.log로 결과를 읽는다.
 마지막 줄: "SOYOS-TEST-RESULT: PASS" 또는 "SOYOS-TEST-RESULT: FAIL".
 
-보는 것 (ROADMAP.md "상시 가동 도우미" → 만들 때 확인할 것):
-  기본 보호   방화벽(들어오는 연결 차단)·보안 자동 업데이트가 처음부터 켜져 있는지
-  적용        [상시 가동으로 바꾸기] → 점검표가 ✔/―로 맞는지, 실제 설정(파일·mask·타이머·linger)이 바뀌었는지
-  서버 프로그램  등록 → 돌고 있는지, 강제로 죽이면 5초 뒤 다시 살아나는지, 포트 열기가 방화벽에 들어가는지
+보는 것 (ROADMAP.md "상시 가동 도우미"):
+  기본 보호   방화벽(들어오는 연결 차단, tailscale0 허용)·보안 저장소만 자동 업데이트가 처음부터 켜져 있는지
+  감시 목록   /etc/soyos-always-on/watch.d/*.conf에 적힌 서비스가 점검표에 한 줄씩 ✔/✖로 나오는지(비면 ―)
+  적용        [상시 가동으로 바꾸기] → 점검표 ✔/―, 실제 설정 파일·타이머, 흔적 파일(/var/lib/soyos-always-on/applied)
   ✖와 다시 적용  설정 하나를 망가뜨리면 ✖와 이유가 뜨고, [다시 적용]으로 ✔가 되는지
-  되돌리기    전체 되돌리기 뒤 점검표가 처음과 같은지, 항목별 되돌리기
+  되돌리기    전체 되돌리기 뒤 점검표가 처음과 같은지, 흔적이 사라지는지, 다른 프로그램의 설정
+              (자동 시작 서비스·설정 조각·방화벽 규칙·감시 목록)은 그대로인지, 항목별 되돌리기
   설치기      질문 화면·적용 단계가 Calamares에 문제없이 올라오는지, "예"/"아니요"/오류 때 설치된 시스템(chroot)에
               무엇이 적용되는지 (Calamares의 Python 단계를 가짜 libcalamares로 그대로 돌린다)
   화면        도우미 창이 만들어지는지
-  Tailscale   공식 저장소에서 서명 확인 → 설치 → 점검표(로그인 필요 ✖) → 되돌리기(인터넷 필요)
+  Tailscale   공식 저장소에서 서명 확인 → 설치 → 점검표(로그인 필요 ✖) → 전체 되돌리기에도 남음 → [지우기](인터넷 필요)
 뚜껑·배터리·실제 온도는 가상 PC에 없어 볼 수 없다. 실제 PC에서 볼 것은 ROADMAP.md에 따로 적었다.
 """
 import glob
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 import traceback
 import types
 
-H = "/usr/lib/soyos/soyos-always-on"
+H = "/usr/libexec/soyos-always-on"
 GUI = "/usr/bin/soyos-always-on"
 CAL_MODULE = "/usr/lib/calamares/modules/soyos-always-on/main.py"
 LIVE_USER = "soyos"
@@ -113,17 +115,68 @@ def step(name):
     return deco
 
 
-ALWAYS_ON_OK = {"firewall": "ok", "autoupdate": "ok", "lid": "ok", "sleep": "ok", "services": "ok",
-                "temp": "ok", "battery": "na", "tailscale": "na"}
-INITIAL = {"firewall": "ok", "autoupdate": "ok", "lid": "na", "sleep": "na", "services": "na",
-           "temp": "na", "battery": "na", "tailscale": "na"}
+ITEM_IDS = ("firewall", "autoupdate", "lid", "sleep", "temp", "battery", "tailscale")
+ALWAYS_ON_OK = {"firewall": "ok", "autoupdate": "ok", "lid": "ok", "sleep": "ok", "temp": "ok",
+                "battery": "na", "tailscale": "na"}
+INITIAL = {"firewall": "ok", "autoupdate": "ok", "lid": "na", "sleep": "na", "temp": "na",
+           "battery": "na", "tailscale": "na", "watch": "na"}
+TRACE_DIR = "/var/lib/soyos-always-on"
+TRACE = TRACE_DIR + "/applied"
+WATCH = "/etc/soyos-always-on/watch.d"
 initial = {}
+
+# 다른 프로그램(예: 집 서버 프로그램)이 자기 몫으로 만들어 두는 것들. 도우미의 되돌리기가 건드리면 안 된다.
+OTHER_UNIT = "other-server.service"
+OTHER_FILES = {
+    "/etc/systemd/logind.conf.d/zz-other-server.conf": "# 다른 프로그램의 뚜껑 설정 (시험용, 내용 없음)\n",
+    "/etc/systemd/sleep.conf.d/zz-other-server.conf": "# 다른 프로그램의 절전 설정 (시험용, 내용 없음)\n",
+    "/etc/systemd/system/other-model.service.d/other.conf": "# 다른 프로그램의 모델 설정 (시험용)\n",
+    WATCH + "/other-server.conf": "other-server.service\n",
+}
+OTHER_UFW = ["allow", "in", "on", "tailscale0", "to", "any", "port", "8765", "proto", "tcp", "comment", "other-server"]
+
+
+def items_only(st=None):
+    return {k: v for k, v in states(st).items() if k in ITEM_IDS}
+
+
+def loose_trace_check():
+    """다른 프로그램이 "도우미가 이미 적용됐다"고 볼 만한 흔적을 느슨하게 찾는다(신호 하나만 맞아도 참).
+    아니요를 고른 SOYOS에서 거짓으로 참이 나오면 안 된다."""
+    for d in ("/etc/soyos-always-on", TRACE_DIR):
+        if os.path.isdir(d) and [n for n in os.listdir(d) if n != "watch.d"]:
+            return f"{d}에 {os.listdir(d)}"
+    for d in ("/etc/soyos", "/var/lib/soyos", "/usr/share/soyos", "/usr/lib/soyos"):
+        if os.path.isdir(d):
+            hit = [n for n in os.listdir(d) if re.search(r"always|server|상시|awake|alwayson", n, re.I)]
+            if hit:
+                return f"{d}에 {hit}"
+    for d in ("/etc/systemd/logind.conf.d", "/etc/systemd/system"):
+        if os.path.isdir(d):
+            hit = [n for n in os.listdir(d) if re.search(r"soyos.*(always|server|awake|thermal|keepon)", n, re.I)]
+            if hit:
+                return f"{d}에 {hit}"
+    return None
+
+
+def trace_lines():
+    try:
+        return [l for l in open(TRACE).read().splitlines() if l and not l.startswith("#")]
+    except FileNotFoundError:
+        return None
+
+
+def other_intact():
+    for f, text in OTHER_FILES.items():
+        assert os.path.exists(f) and open(f).read() == text, f"다른 프로그램의 파일이 바뀌거나 사라짐: {f}"
+    assert sh(["systemctl", "is-active", OTHER_UNIT]).stdout.strip() == "active", "다른 프로그램의 서비스가 꺼짐"
+    assert "8765/tcp on tailscale0" in sh(["ufw", "status"], check=True).stdout, "다른 프로그램의 방화벽 규칙이 사라짐"
 
 
 def main():
     log("SOYOS-TEST-START 상시 가동 도우미")
 
-    @step("ISO에 도우미 파일이 모두 들어 있음")
+    @step("ISO에 도우미 파일이 모두 들어 있음, '아니요' 상태에서 흔적이 없음")
     def _():
         for f in [H, GUI, "/usr/share/applications/soyos-always-on.desktop",
                   "/etc/xdg/autostart/soyos-always-on-firstrun.desktop",
@@ -138,27 +191,36 @@ def main():
         for f in (H, GUI):
             assert os.access(f, os.X_OK), f"실행 권한 없음: {f}"
         sh(["pkaction", "--action-id", "kr.dongahcurrency.soyos.always-on"], check=True)
+        assert os.path.isdir(WATCH) and os.listdir(WATCH) == [], "감시 목록 폴더가 없거나 비어 있지 않음"
+        assert os.listdir("/etc/soyos-always-on") == ["watch.d"], os.listdir("/etc/soyos-always-on")
+        hit = loose_trace_check()
+        assert hit is None, f"아무것도 적용하지 않았는데 흔적처럼 보이는 것: {hit}"
 
-    @step("기본 보호: 방화벽이 켜져 있고 들어오는 연결을 막음")
+    @step("기본 보호: 방화벽이 켜져 있고 들어오는 연결을 막음, tailscale0은 허용")
     def _():
         v = sh(["ufw", "status", "verbose"], check=True).stdout
         log(v.strip())
         assert "Status: active" in v, "ufw가 꺼져 있음"
         assert "deny (incoming)" in v, "들어오는 연결 기본값이 차단이 아님"
         assert "allow (outgoing)" in v, "나가는 연결 기본값이 허용이 아님"
+        for cmd, chain in ((["iptables"], "ufw-before-input"), (["ip6tables"], "ufw6-before-input")):
+            rules = sh(cmd + ["-S", chain], check=True).stdout
+            assert f"-A {chain} -i tailscale0 -j ACCEPT" in rules, f"{cmd[0]}에 tailscale0 허용이 없음\n{rules}"
 
-    @step("기본 보호: 보안 업데이트 자동 설치가 켜져 있음")
+    @step("기본 보호: 보안 업데이트만 자동 설치, 자동 재시작 없음")
     def _():
         dump = sh(["apt-config", "dump"], check=True).stdout
         assert 'APT::Periodic::Unattended-Upgrade "1";' in dump
+        assert 'Unattended-Upgrade::Automatic-Reboot "false";' in dump
+        pats = [l for l in dump.splitlines() if l.startswith("Unattended-Upgrade::Origins-Pattern:: ")]
+        assert pats and all("label=Debian-Security" in l for l in pats), "\n".join(pats)
         assert sh(["systemctl", "is-enabled", "apt-daily-upgrade.timer"]).stdout.strip() == "enabled"
-        assert not os.path.exists("/etc/apt/apt.conf.d/52soyos-always-on-autoupdate-off")
 
-    @step("처음 점검표: 방화벽·자동 업데이트만 ✔, 나머지는 ―")
+    @step("처음 점검표: 방화벽·자동 업데이트만 ✔, 나머지와 감시 목록은 ―")
     def _():
         st = expect_states(INITIAL)
-        initial.update(states(st))
-        log(json.dumps(st["items"], ensure_ascii=False, indent=1))
+        initial.update(items_only(st))
+        log("\n".join(f"  {i['id']}: {i['state']} {i['detail']}" for i in st["items"]))
         r = sh(["runuser", "-u", LIVE_USER, "--", H, "status"], check=True)   # 관리자 권한 없이도 읽힘
         assert json.loads(r.stdout.strip().splitlines()[-1])["root"] is False
 
@@ -166,9 +228,36 @@ def main():
     def _():
         r = sh([H, "apply"])
         assert r.returncode == 5, f"종료 코드 {r.returncode}"
-        assert states() == initial
+        assert items_only() == initial
 
-    @step("상시 가동으로 바꾸기 → 점검표 ✔")
+    @step("감시 목록: watch.d/*.conf의 서비스마다 한 줄, 켜짐 ✔ / 꺼짐·없음·잘못된 이름 ✖")
+    def _():
+        sh(["systemd-run", "--unit=other-server", "--property=Restart=no", "sleep", "infinity"], check=True)
+        for f, text in OTHER_FILES.items():
+            os.makedirs(os.path.dirname(f), exist_ok=True)
+            open(f, "w").write(text)
+        sh(["systemctl", "daemon-reload"], check=True)
+        sh(["ufw", *OTHER_UFW], check=True)
+        st = expect_states({"watch:other-server.service": "ok", "firewall": "ok"})   # 다른 프로그램의 tailscale0 규칙은 ✖ 사유가 아님
+        assert "watch" not in states(st)
+        open(WATCH + "/more.conf", "w").write("# 주석과 빈 줄은 넘긴다\n\nmissing-thing.service\nbad name;rm\n")
+        open(WATCH + "/ignored.txt", "w").write("not-read.service\n")     # .conf가 아니면 읽지 않는다
+        st = expect_states({"watch:other-server.service": "ok", "watch:missing-thing.service": "fail",
+                            "watch:bad name;rm": "fail"})
+        assert "watch:not-read.service" not in states(st)
+        for i in st["items"]:
+            if i["id"].startswith("watch:"):
+                log(f"  {i['state']} {i['name']} — {i['detail']} {i['reason']}")
+        os.remove(WATCH + "/more.conf")
+        os.remove(WATCH + "/ignored.txt")
+        sh(["systemctl", "stop", OTHER_UNIT], check=True)
+        st = expect_states({"watch:other-server.service": "fail"})
+        log("  꺼졌을 때: " + next(i["reason"] for i in st["items"] if i["id"] == "watch:other-server.service"))
+        sh(["systemd-run", "--unit=other-server", "--property=Restart=no", "sleep", "infinity"], check=True)
+        expect_states({"watch:other-server.service": "ok"})
+        other_intact()
+
+    @step("상시 가동으로 바꾸기 → 점검표 ✔, 흔적 파일")
     def _():
         helper("apply", "--user", LIVE_USER)
         st = expect_states(ALWAYS_ON_OK)
@@ -176,93 +265,88 @@ def main():
         text = open("/etc/systemd/logind.conf.d/soyos-always-on.conf").read()
         for k in ("HandleLidSwitch=ignore", "HandleLidSwitchExternalPower=ignore", "HandleLidSwitchDocked=ignore"):
             assert k in text, k
-        for t in ("sleep.target", "suspend.target", "hibernate.target", "hybrid-sleep.target"):
-            assert sh(["systemctl", "is-enabled", t]).stdout.strip() == "masked", t
+        text = open("/etc/systemd/sleep.conf.d/soyos-always-on.conf").read()
+        for k in ("AllowSuspend=no", "AllowHibernation=no", "AllowSuspendThenHibernate=no", "AllowHybridSleep=no"):
+            assert k in text, k
         assert sh(["systemctl", "is-active", "soyos-always-on-temp.timer"]).stdout.strip() == "active"
-        assert os.path.exists(f"/var/lib/systemd/linger/{LIVE_USER}")
-        assert os.path.exists("/var/lib/soyos-always-on/backup/lid.json")
+        assert trace_lines() == ["lid", "sleep", "temp"], trace_lines()
+        assert os.listdir(TRACE_DIR) == ["applied"], os.listdir(TRACE_DIR)
+        assert os.listdir("/etc/soyos-always-on") == ["watch.d"]
+        assert loose_trace_check(), "적용했는데 흔적이 보이지 않음"
+        assert st["trace"] == ["lid", "sleep", "temp"]
 
-    @step("절전이 정말 막혔는지 (systemctl suspend가 거절되어야 함)")
+    @step("절전이 정말 막혔는지 (CanSuspend=na, systemctl suspend 거절)")
     def _():
+        r = sh(["busctl", "call", "org.freedesktop.login1", "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager", "CanSuspend"])
+        log(f"CanSuspend → {r.stdout.strip()}")
+        assert r.stdout.strip() == 's "na"', r.stdout
         r = sh(["systemctl", "suspend"], timeout=60)
         log(f"systemctl suspend → {r.returncode} {r.stderr.strip()}")
         assert r.returncode != 0, "절전 요청이 받아들여졌음"
 
     @step("온도 검사 한 번 (가상 PC에는 센서가 없을 수 있음)")
     def _():
-        r = helper("temp-check")
-        log(r.stdout.strip() or "(출력 없음)")
+        log(helper("temp-check").stdout.strip() or "(출력 없음)")
         sh(["systemctl", "start", "soyos-always-on-temp.service"], check=True)
 
-    @step("서버 프로그램 등록 → 돌고, 죽이면 5초 뒤 다시 살아남, 포트 열기")
+    @step("포트 열기·닫기, 다른 프로그램이 연 규칙은 닫지 않음")
     def _():
-        helper("service-add", "test-web", "python3 -m http.server 8099 --bind 127.0.0.1", "--user", LIVE_USER)
-        unit = "soyos-always-on-svc-test-web.service"
-        wait_for(lambda: sh(["systemctl", "is-active", unit]).stdout.strip() == "active", 20, "서비스가 켜지지 않음")
-        assert unit_prop(unit, "User") == LIVE_USER
-        assert unit_prop(unit, "Restart") == "always"
-        assert sh(["systemctl", "is-enabled", unit]).stdout.strip() == "enabled"
-        wait_for(lambda: sh(["curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8099/"]).returncode == 0,
-                 20, "등록한 프로그램이 응답하지 않음")
-        pid = unit_prop(unit, "MainPID")
-        sh(["systemctl", "kill", "-s", "KILL", unit], check=True)
-        time.sleep(9)
-        assert sh(["systemctl", "is-active", unit]).stdout.strip() == "active", "다시 시작되지 않음"
-        new = unit_prop(unit, "MainPID")
-        assert new not in ("0", pid), f"PID가 그대로({pid} → {new})"
-        log(f"다시 시작 확인: PID {pid} → {new}")
         helper("port-open", "8099/tcp")
         assert "8099/tcp" in sh(["ufw", "status"], check=True).stdout
-        st = expect_states(ALWAYS_ON_OK)
-        svc = next(i for i in st["items"] if i["id"] == "services")
-        assert "test-web(active)" in svc["detail"], svc["detail"]
+        expect_states({"firewall": "ok"})
+        r = helper("port-close", "8765/tcp", expect=2)
+        log("  다른 프로그램의 포트 닫기 거절: " + r.stderr.strip())
+        other_intact()
 
     @step("방화벽 포트가 목록과 다르면 ✖")
     def _():
         sh(["ufw", "allow", "9999/tcp"], check=True)        # 도우미 몰래 연 포트
         st = expect_states({"firewall": "fail"})
-        log(next(i for i in st["items"] if i["id"] == "firewall")["reason"])
+        log("  " + next(i for i in st["items"] if i["id"] == "firewall")["reason"])
         sh(["ufw", "delete", "allow", "9999/tcp"], check=True)
         expect_states({"firewall": "ok"})
 
     @step("설정이 망가지면 ✖와 이유 → [다시 적용]으로 ✔")
     def _():
         os.remove("/etc/systemd/logind.conf.d/soyos-always-on.conf")
-        sh(["systemctl", "unmask", "hibernate.target"], check=True)
-        st = expect_states({"lid": "fail", "sleep": "fail"})
+        os.remove("/etc/systemd/sleep.conf.d/soyos-always-on.conf")
+        sh(["systemctl", "stop", "soyos-always-on-temp.timer"], check=True)
+        st = expect_states({"lid": "fail", "sleep": "fail", "temp": "fail"})
         for i in st["items"]:
-            if i["state"] == "fail":
+            if i["state"] == "fail" and i["id"] in ITEM_IDS:
                 assert i["reason"], f"{i['id']}: 이유가 비었음"
                 log(f"  ✖ {i['id']}: {i['reason']}")
-        helper("enable", "lid")
-        helper("enable", "sleep")
+        for item in ("lid", "sleep", "temp"):
+            helper("enable", item)
         expect_states(ALWAYS_ON_OK)
 
     @step("도우미 창이 만들어짐 (soyos-always-on --check)")
     def _():
-        r = sh(["runuser", "-u", LIVE_USER, "--", "env", *[f"{k}={v}" for k, v in X_ENV.items()],
-                GUI, "--check"], timeout=60)
+        env = ["env", *[f"{k}={v}" for k, v in X_ENV.items()]]
+        r = sh(["runuser", "-u", LIVE_USER, "--", *env, GUI, "--check"], timeout=60)
         log((r.stdout + r.stderr).strip()[-600:])
         assert r.returncode == 0
-        r = sh(["runuser", "-u", LIVE_USER, "--", "env", *[f"{k}={v}" for k, v in X_ENV.items()],
-                GUI, "--first-run"], timeout=20)
+        r = sh(["runuser", "-u", LIVE_USER, "--", *env, GUI, "--first-run"], timeout=20)
         assert r.returncode == 0, "체험 모드 첫 실행은 창 없이 끝나야 함"
 
-    @step("전체 되돌리기 → 점검표가 처음과 같음")
+    @step("전체 되돌리기 → 점검표가 처음과 같음, 흔적 사라짐, 다른 프로그램 설정은 그대로")
     def _():
         helper("revert", "all")
         st = status()
-        assert states(st) == initial, f"처음 {initial}\n지금 {states(st)}"
-        assert not os.path.exists("/etc/systemd/logind.conf.d/soyos-always-on.conf")
-        for t in ("sleep.target", "suspend.target", "hibernate.target", "hybrid-sleep.target"):
-            assert sh(["systemctl", "is-enabled", t]).stdout.strip() != "masked", t
+        assert items_only(st) == initial, f"처음 {initial}\n지금 {items_only(st)}"
+        for f in ("/etc/systemd/logind.conf.d/soyos-always-on.conf", "/etc/systemd/sleep.conf.d/soyos-always-on.conf",
+                  TRACE):
+            assert not os.path.exists(f), f"남음: {f}"
         assert sh(["systemctl", "is-enabled", "soyos-always-on-temp.timer"]).stdout.strip() == "disabled"
-        assert not os.path.exists(f"/var/lib/systemd/linger/{LIVE_USER}")
-        assert not os.path.exists("/etc/systemd/system/soyos-always-on-svc-test-web.service")
-        assert sh(["systemctl", "is-active", "soyos-always-on-svc-test-web.service"]).stdout.strip() != "active"
         assert "8099" not in sh(["ufw", "status"], check=True).stdout
-        assert not glob.glob("/var/lib/soyos-always-on/backup/*.json"), "되돌리기 기록이 남음"
+        assert not glob.glob("/var/lib/soyos-always-on-state/backup/*.json"), "되돌리기 기록이 남음"
         assert all(not i["revertable"] for i in st["items"])
+        assert not os.path.isdir(TRACE_DIR) or os.listdir(TRACE_DIR) == []
+        hit = loose_trace_check()
+        assert hit is None, f"되돌렸는데 흔적처럼 보이는 것: {hit}"
+        other_intact()
+        expect_states({"watch:other-server.service": "ok"})
 
     @step("항목별 끄기·되돌리기 (방화벽·자동 업데이트·뚜껑)")
     def _():
@@ -277,13 +361,16 @@ def main():
         helper("revert", "autoupdate")
         helper("enable", "lid")
         expect_states({"lid": "ok"})
+        assert trace_lines() == ["lid"]
         helper("revert", "lid")
-        assert states() == initial
+        assert trace_lines() is None
+        assert items_only() == initial
+        other_intact()
 
     @step("설치기: 질문 화면과 적용 단계가 Calamares에 올라옴")
     def _():
-        sh(["runuser", "-u", LIVE_USER, "--", "env", *[f"{k}={v}" for k, v in X_ENV.items()],
-            "xhost", "+SI:localuser:root"])
+        env_x = ["env", *[f"{k}={v}" for k, v in X_ENV.items()]]
+        sh(["runuser", "-u", LIVE_USER, "--", *env_x, "xhost", "+SI:localuser:root"])
         sh(["rm", "-rf", "/root/.cache/calamares"])
         env = dict(os.environ, HOME="/root", XDG_RUNTIME_DIR="/tmp/xdg-root", **X_ENV)
         os.makedirs("/tmp/xdg-root", mode=0o700, exist_ok=True)
@@ -300,12 +387,10 @@ def main():
             except subprocess.TimeoutExpired:
                 p.kill()
         text = open(logf, errors="replace").read()
-        sh(["cp", logf, "/tmp/calamares-session.log"])
         bad = [l for l in text.splitlines()
                if any(s in l for s in ("loading FAILED", "not found in module search paths", "cannot be created",
                                        "Initialization Failed", "before it in sequence", "Missing variables"))]
-        lines = [l for l in text.splitlines() if "PackageChooser" in l or "soyos" in l.lower()]
-        log("\n".join(lines[-12:]))
+        log("\n".join([l for l in text.splitlines() if "PackageChooser" in l or "soyos" in l.lower()][-12:]))
         assert not bad, "Calamares 기록에 오류:\n" + "\n".join(bad[-10:])
         assert "Loaded PackageChooser with 2 entries" in text
         # 적용 단계(soyos-always-on, Python)는 시작할 때 다른 모듈과 함께 찾아 올린다. 못 찾으면 위 오류 줄에 걸린다.
@@ -315,27 +400,35 @@ def main():
     def _():
         calamares_chroot_test()
 
-    @step("Tailscale: 공식 저장소에서 서명 확인 → 설치 → 로그인 필요 ✖ → 되돌리기")
+    @step("Tailscale: 공식 저장소에서 서명 확인 → 설치 → 로그인 필요 ✖ → 전체 되돌리기에도 남음 → [지우기]")
     def _():
         r = helper("tailscale-install", "--user", LIVE_USER, expect=None)
         log(r.stderr.strip()[-1500:])
         assert r.returncode == 0, f"설치 실패 (종료 코드 {r.returncode})"
-        assert os.path.exists("/etc/apt/sources.list.d/tailscale.list")
-        assert os.path.exists("/usr/share/keyrings/tailscale-archive-keyring.gpg")
+        assert os.path.exists("/etc/apt/sources.list.d/soyos-always-on-tailscale.list")
+        assert os.path.exists("/usr/share/keyrings/soyos-always-on-tailscale.gpg")
         log(sh(["tailscale", "version"], check=True).stdout.strip())
-        assert "tailscale0" in sh(["ufw", "status"], check=True).stdout, "방화벽에 tailscale0 허용이 없음"
-        st = expect_states({"tailscale": "fail"})
+        st = expect_states({"tailscale": "fail", "firewall": "ok"})
         ts = next(i for i in st["items"] if i["id"] == "tailscale")
         log(f"  ✖ tailscale: {ts['detail']} — {ts['reason']}")
-        helper("revert", "tailscale")
+        assert trace_lines() == ["tailscale"], trace_lines()
+        helper("revert", "all")      # Tailscale은 되돌리기 대상이 아니다(다른 프로그램도 쓸 수 있음)
+        assert "install ok installed" in sh(["dpkg-query", "-W", "-f=${Status}", "tailscale"]).stdout
+        helper("disable", "tailscale")
         assert "install ok installed" not in sh(["dpkg-query", "-W", "-f=${Status}", "tailscale"]).stdout
-        assert not os.path.exists("/etc/apt/sources.list.d/tailscale.list")
-        assert not os.path.exists("/usr/share/keyrings/tailscale-archive-keyring.gpg")
-        assert "tailscale0" not in sh(["ufw", "status"], check=True).stdout
+        assert not os.path.exists("/etc/apt/sources.list.d/soyos-always-on-tailscale.list")
+        assert not os.path.exists("/usr/share/keyrings/soyos-always-on-tailscale.gpg")
+        assert trace_lines() is None
+        other_intact()
 
-    @step("마지막 점검표가 처음과 같음")
+    @step("마지막: 다른 프로그램 설정을 치우면 점검표가 처음과 같음")
     def _():
-        assert states() == initial, f"처음 {initial}\n지금 {states()}"
+        sh(["systemctl", "stop", OTHER_UNIT])
+        sh(["ufw", "delete", *OTHER_UFW[:-2]])
+        for f in OTHER_FILES:
+            os.remove(f)
+        st = status()
+        assert states(st) == INITIAL, f"처음 {INITIAL}\n지금 {states(st)}"
 
     log(f"실패한 시험: {', '.join(FAILED)}" if FAILED else "모든 시험 통과")
     log("SOYOS-TEST-RESULT: " + ("FAIL" if FAILED else "PASS"))
@@ -393,16 +486,12 @@ def run_calamares_module(root, gs, call=None):
 
 
 def applied(root):
-    def link(p):
-        p = root + p
-        return os.path.islink(p) and os.readlink(p) == "/dev/null"
     return {
         "lid": os.path.exists(root + "/etc/systemd/logind.conf.d/soyos-always-on.conf"),
-        "sleep": all(link(f"/etc/systemd/system/{t}") for t in
-                     ("sleep.target", "suspend.target", "hibernate.target", "hybrid-sleep.target")),
+        "sleep": os.path.exists(root + "/etc/systemd/sleep.conf.d/soyos-always-on.conf"),
         "temp": os.path.islink(root + "/etc/systemd/system/timers.target.wants/soyos-always-on-temp.timer"),
-        "linger": os.path.exists(root + "/var/lib/systemd/linger/tester"),
-        "first_boot": os.path.exists(root + "/var/lib/soyos-always-on/first-boot"),
+        "trace": os.path.exists(root + TRACE),
+        "first_boot": os.path.exists(root + "/var/lib/soyos-always-on-state/first-boot"),
     }
 
 
@@ -418,10 +507,12 @@ def calamares_chroot_test():
         r = sh(["chroot", root, H, "status"], check=True)
         st = json.loads(r.stdout.strip().splitlines()[-1])
         got = states(st)
-        for k in ("firewall", "autoupdate", "lid", "sleep", "services", "temp"):
+        for k in ("firewall", "autoupdate", "lid", "sleep", "temp"):
             assert got[k] == "ok", f"설치된 시스템 점검표 {k}: {got[k]}"
         assert got["tailscale"] == "na", "Tailscale은 설치 중에 하지 않아야 함"
-        assert os.path.exists(root + "/var/lib/soyos-always-on/backup/lid.json"), "되돌리기 기록 없음"
+        assert st["trace"] == ["lid", "sleep", "temp"], st["trace"]
+        assert os.listdir(root + TRACE_DIR) == ["applied"]
+        assert os.path.exists(root + "/var/lib/soyos-always-on-state/backup/lid.json"), "되돌리기 기록 없음"
 
         for answer in ("no", None):
             new_target(root)

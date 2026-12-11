@@ -7,7 +7,7 @@
 
 ## 빌드·테스트·실행
 - 내 PC에서 빌드하지 않는다. GitHub Actions의 **ISO 빌드** 워크플로를 수동 실행하면 시험판, `v`로 시작하는 태그를 올리면 정식 릴리스(`.github/workflows/build-iso.yml` → `build/build-iso.sh`, 데비안 13 컨테이너).
-- 빌드 끝에 QEMU 부팅 시험(`build/boot-test.py`, BIOS·UEFI × USB·CD)이 돌고, 실패하면 Releases에 올리지 않는다.
+- 빌드 끝에 QEMU 부팅 시험(`build/boot-test.py`, BIOS·UEFI × USB·CD)과 ISO 안 상시 가동 도우미 시험(`build/guest-tests/always-on`)이 돌고, 실패하면 Releases에 올리지 않는다.
 - 실패 시: Actions 실행 화면의 Artifacts → build-log(빌드), boot-test(부팅 시험 화면).
 - 테스트: 작업할 때 Claude Code가 정하고 기록(첫 빌드 확인 목록은 `ROADMAP.md`).
 

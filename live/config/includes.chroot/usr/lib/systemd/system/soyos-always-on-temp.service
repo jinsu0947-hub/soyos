@@ -5,4 +5,4 @@ Description=SOYOS 온도 감시
 
 [Service]
 Type=oneshot
-ExecStart=/usr/lib/soyos/soyos-always-on temp-check
+ExecStart=/usr/libexec/soyos-always-on temp-check

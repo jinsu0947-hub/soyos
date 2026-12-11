@@ -2,7 +2,7 @@
 """SOYOS 상시 가동 도우미 (화면).
 
 노트북을 뚜껑 닫은 채 집 서버처럼 켜 두는 사람을 위한 도우미. 실제 설정은
-/usr/lib/soyos/soyos-always-on이 관리자 권한(pkexec)으로 바꾼다. 설계는 ROADMAP.md에 있다.
+/usr/libexec/soyos-always-on이 관리자 권한(pkexec)으로 바꾼다. 설계는 ROADMAP.md에 있다.
 
   soyos-always-on               창을 연다 (시작 메뉴)
   soyos-always-on --first-run   설치 중 "예"를 고른 시스템에서 첫 로그인 때 한 번만 연다
@@ -21,7 +21,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
-HELPER = "/usr/lib/soyos/soyos-always-on"
+HELPER = "/usr/libexec/soyos-always-on"
 CONF_DIR = os.path.join(GLib.get_user_config_dir(), "soyos")
 FIRST_DONE = os.path.join(CONF_DIR, "always-on-first-run-done")
 BIOS_FILE = os.path.join(CONF_DIR, "always-on-bios.json")
@@ -42,7 +42,7 @@ CSS = b"""
 
 MARK = {"ok": "✔", "fail": "✖", "na": "―"}
 MARK_CLASS = {"ok": "soyos-ok", "fail": "soyos-error", "na": "soyos-muted"}
-SWITCHABLE = ("firewall", "autoupdate", "lid", "sleep", "services", "temp", "battery")
+SWITCHABLE = ("firewall", "autoupdate", "lid", "sleep", "temp", "battery")
 
 ERRORS = {
     126: "비밀번호 입력을 취소했습니다.",
@@ -185,24 +185,10 @@ class Window(Gtk.Window):
         msgbox.pack_start(self.message, True, True, 0)
         box.pack_start(msgbox, False, False, 0)
 
-        # --- 서버 프로그램
-        box.pack_start(Gtk.Separator(), False, False, 4)
-        box.pack_start(heading("서버 프로그램"), False, False, 0)
-        box.pack_start(label("여기 등록한 프로그램은 로그인하지 않아도 켤 때 시작하고, 꺼지면 5초 뒤 다시 시작합니다. "
-                             "지금 로그인한 사용자 권한으로 돕니다. 예: 이름 minecraft-server, "
-                             "명령 java -jar /home/사용자/server/server.jar nogui", cls="soyos-muted"),
-                       False, False, 0)
-        self.svc_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        box.pack_start(self.svc_list, False, False, 0)
-        add = Gtk.Box(spacing=8)
-        self.svc_name = Gtk.Entry(placeholder_text="이름 (영어 소문자·숫자·-)")
-        self.svc_cmd = Gtk.Entry(placeholder_text="실행할 명령")
-        add_btn = Gtk.Button(label="등록")
-        add_btn.connect("clicked", self.on_service_add)
-        add.pack_start(self.svc_name, False, False, 0)
-        add.pack_start(self.svc_cmd, True, True, 0)
-        add.pack_start(add_btn, False, False, 0)
-        box.pack_start(add, False, False, 0)
+        # --- 감시 목록 안내
+        box.pack_start(label("다른 프로그램(예: 집 서버 프로그램)이 /etc/soyos-always-on/watch.d/에 자기 서비스 이름을 "
+                             "적어 두면, 위 점검표에 그 서비스가 켜져 있는지 한 줄씩 보여 줍니다. 도우미는 보여 주기만 하고 "
+                             "그 서비스를 켜거나 고치지 않습니다.", cls="soyos-muted"), False, False, 0)
 
         # --- 방화벽 포트
         box.pack_start(Gtk.Separator(), False, False, 4)
@@ -326,6 +312,8 @@ class Window(Gtk.Window):
                 b.set_valign(Gtk.Align.CENTER)
                 self.grid.attach(b, col, y, 1, 1)
             col += 1
+            if it.get("kind") == "watch":
+                continue
             if it["id"] in SWITCHABLE and not (it["id"] == "battery" and not st["battery_supported"]):
                 sw = Gtk.Switch()
                 sw.set_active(it["chosen"])
@@ -333,22 +321,6 @@ class Window(Gtk.Window):
                 sw.connect("notify::active", self.on_switch, it["id"])
                 self.grid.attach(sw, col, y, 1, 1)
         self.grid.show_all()
-
-        for child in self.svc_list.get_children():
-            self.svc_list.remove(child)
-        for name, svc in st["services"].items():
-            r = Gtk.Box(spacing=8)
-            r.pack_start(label(f"<b>{GLib.markup_escape_text(name)}</b>  "
-                               f"{GLib.markup_escape_text(svc['command'])}  "
-                               f"<span foreground='#666666'>({GLib.markup_escape_text(svc['user'])})</span>",
-                               markup=True), True, True, 0)
-            b = Gtk.Button(label="삭제")
-            b.connect("clicked", lambda _b, n=name: self.helper(["service-remove", n], "지우는 중…"))
-            r.pack_end(b, False, False, 0)
-            self.svc_list.pack_start(r, False, False, 0)
-        if not st["services"]:
-            self.svc_list.pack_start(label("등록한 프로그램이 없습니다.", cls="soyos-muted"), False, False, 0)
-        self.svc_list.show_all()
 
         for child in self.port_list.get_children():
             self.port_list.remove(child)
@@ -374,7 +346,7 @@ class Window(Gtk.Window):
     # ---------------------------------------------------------- 관리자 권한으로 실행
 
     def set_sensitive_all(self, on):
-        for w in (self.apply_btn, self.revert_btn, self.grid, self.svc_list, self.port_list,
+        for w in (self.apply_btn, self.revert_btn, self.grid, self.port_list,
                   self.ts_install, self.ts_login, self.ts_remove):
             w.set_sensitive(on)
 
@@ -452,24 +424,13 @@ class Window(Gtk.Window):
     def on_revert_all(self, _b):
         d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
                               buttons=Gtk.ButtonsType.YES_NO, text="도우미가 바꾼 것을 모두 되돌릴까요?")
-        d.format_secondary_text("등록한 서버 프로그램과 연 포트도 지워집니다. 방화벽·보안 자동 업데이트는 "
-                                "도우미가 바꾸기 전 상태(보통 켜짐)로 돌아갑니다.")
+        d.format_secondary_text("도우미가 연 포트도 닫습니다. 방화벽·보안 자동 업데이트는 도우미가 바꾸기 전 "
+                                "상태(보통 켜짐)로 돌아갑니다. Tailscale과 다른 프로그램의 설정(자동 시작 서비스, "
+                                "방화벽 규칙, 감시 목록)은 건드리지 않습니다.")
         answer = d.run()
         d.destroy()
         if answer == Gtk.ResponseType.YES:
             self.helper(["revert", "all"], "되돌리는 중…")
-
-    def on_service_add(self, _b):
-        name, cmd = self.svc_name.get_text().strip(), self.svc_cmd.get_text().strip()
-        if not re.match(r"^[a-z0-9][a-z0-9-]{0,31}$", name) or not cmd:
-            self.set_message("이름은 영어 소문자·숫자·- 로 32자까지, 명령은 비우면 안 됩니다.", error=True)
-            return
-
-        def done(code):
-            if code == 0:
-                self.svc_name.set_text("")
-                self.svc_cmd.set_text("")
-        self.helper(["service-add", name, cmd], "등록하는 중…", done=done)
 
     def on_port_open(self, _b):
         spec = self.port_entry.get_text().strip()
@@ -511,7 +472,7 @@ def live_notice():
 def main():
     args = sys.argv[1:]
     if "--first-run" in args:
-        if is_live() or os.path.exists(FIRST_DONE) or not os.path.exists("/var/lib/soyos-always-on/first-boot"):
+        if is_live() or os.path.exists(FIRST_DONE) or not os.path.exists("/var/lib/soyos-always-on-state/first-boot"):
             return 0
         os.makedirs(CONF_DIR, exist_ok=True)
         open(FIRST_DONE, "w").close()

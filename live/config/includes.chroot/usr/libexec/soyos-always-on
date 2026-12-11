@@ -2,15 +2,13 @@
 """SOYOS 상시 가동 도우미 — 실제 설정을 바꾸는 쪽(관리자 권한).
 
 화면(/usr/bin/soyos-always-on)이 pkexec로 부르고, 설치기(Calamares)가 설치 직후 한 번 부른다.
-설계와 이유는 ROADMAP.md "상시 가동 도우미"에 있다.
+설계·이유와 다른 프로그램과의 약속(흔적 파일, 감시 목록)은 ROADMAP.md "상시 가동 도우미"에 있다.
 
-  status                          점검표를 JSON으로 (관리자 권한 없이도 된다. 그때는 방화벽 포트 비교만 빠진다)
-  apply                           상시 가동으로 바꾸기: 뚜껑·절전·서버 프로그램 바탕·온도 감시·충전 상한(지원 시)
+  status                          점검표를 JSON으로 (관리자 권한 없이도 된다. 그때는 방화벽 세부 비교만 빠진다)
+  apply                           상시 가동으로 바꾸기: 뚜껑·절전·온도 감시·충전 상한(지원 시)
                                   + 방화벽·보안 자동 업데이트가 켜져 있게
   enable ITEM… / disable ITEM…    항목별로 켜고 끄기
-  revert ITEM… | revert all       도우미가 바꾸기 전 상태로 되돌리기(항목별·전체)
-  service-add NAME COMMAND [--user U] / service-remove NAME
-                                  서버 프로그램을 부팅 때 자동 시작·꺼지면 5초 뒤 다시 시작하게 등록·삭제
+  revert ITEM… | revert all       도우미가 바꾸기 전 상태로 되돌리기(항목별·전체, Tailscale 제외)
   port-open SPEC / port-close SPEC
                                   방화벽에 포트 열기·닫기 (예: 8080/tcp)
   tailscale-install / tailscale-up [--user U]
@@ -18,10 +16,16 @@
   install-time yes|no [--user U]  설치기가 설치된 시스템 안(chroot)에서 부른다. 실패해도 0으로 끝난다
   temp-check / battery-boot       타이머·부팅 서비스가 부른다
 
-ITEM: firewall autoupdate lid sleep services temp battery tailscale
-마지막 줄에 점검표 JSON을 찍는다(status·apply·enable·disable·revert·service-*·port-*·tailscale-*).
+ITEM: firewall autoupdate lid sleep temp battery tailscale
+마지막 줄에 점검표 JSON을 찍는다(status·apply·enable·disable·revert·port-*·tailscale-*).
 종료 코드: 0 성공, 1 실패, 2 잘못된 인자, 3 받은 파일 검증 실패, 4 SSH로 접속 중이라 방화벽을 켜지 않음,
           5 체험 모드(설치된 시스템에서만 동작)
+
+지키는 것:
+  - 도우미가 만들고 지우는 파일·서비스에는 모두 "soyos-always-on"이 이름에 들어간다. 되돌리기는 그것만 지운다.
+    다른 프로그램의 자동 시작 서비스, 설정 조각, 방화벽 규칙, 감시 목록 파일은 읽기만 하고 바꾸지 않는다.
+  - 흔적 파일(/var/lib/soyos-always-on/applied)은 SOYOS가 쓰기만 한다. 다른 프로그램은 읽기만 한다.
+  - 감시 목록(/etc/soyos-always-on/watch.d/*.conf)은 다른 프로그램이 쓰고, SOYOS는 읽기만 한다.
 """
 import glob
 import json
@@ -34,23 +38,29 @@ import sys
 import tempfile
 import time
 
-STATE = "/var/lib/soyos-always-on"
+# 도우미 자신의 기록. 되돌리기에 쓴다. (흔적 폴더와 따로 둔다: 흔적 폴더에는 흔적 파일 하나만 둔다)
+STATE = "/var/lib/soyos-always-on-state"
 BACKUP = os.path.join(STATE, "backup")
 CHOSEN = os.path.join(STATE, "chosen.json")
 PORTS = os.path.join(STATE, "ports.json")
-SERVICES = os.path.join(STATE, "services.json")
 FIRST_BOOT = os.path.join(STATE, "first-boot")
-SVC_DIR = "/etc/soyos-always-on/services"
-UNIT_DIR = "/etc/systemd/system"
 RUN_DIR = "/run/soyos-always-on"
+
+# 다른 프로그램과의 약속 (ROADMAP.md "상시 가동 도우미" → 다른 프로그램과의 약속)
+TRACE_DIR = "/var/lib/soyos-always-on"
+TRACE = os.path.join(TRACE_DIR, "applied")
+TRACE_ITEMS = ("lid", "sleep", "temp", "battery", "tailscale")
+WATCH_DIR = "/etc/soyos-always-on/watch.d"
+UNIT_RE = re.compile(r"^[A-Za-z0-9:_.@\\-]{1,255}$")
 
 LID_CONF = "/etc/systemd/logind.conf.d/soyos-always-on.conf"
 LID_KEYS = ("HandleLidSwitch", "HandleLidSwitchExternalPower", "HandleLidSwitchDocked")
-SLEEP_TARGETS = ("sleep.target", "suspend.target", "hibernate.target", "hybrid-sleep.target")
+SLEEP_CONF = "/etc/systemd/sleep.conf.d/soyos-always-on.conf"
+SLEEP_KEYS = ("AllowSuspend", "AllowHibernation", "AllowSuspendThenHibernate", "AllowHybridSleep")
 AUTOUPDATE_OFF = "/etc/apt/apt.conf.d/52soyos-always-on-autoupdate-off"
 TEMP_TIMER = "soyos-always-on-temp.timer"
 BATTERY_SERVICE = "soyos-always-on-battery.service"
-SVC_PREFIX = "soyos-always-on-svc-"
+UFW_COMMENT = "soyos-always-on"
 
 # 첫 값일 뿐, 실제 노트북에서 확인하고 고친다(ROADMAP.md).
 TEMP_WARN = 85
@@ -58,25 +68,26 @@ TEMP_CRIT = 95
 BATTERY_LIMIT = 80
 
 # Tailscale 공식 apt 저장소 (https://tailscale.com/kb/1174/install-debian-bookworm 의 trixie판)
+# 파일 이름에 soyos-always-on을 붙인다: Tailscale 공식 설치 스크립트가 쓰는 tailscale.list와 겹치지 않게.
 TS_KEY_URL = "https://pkgs.tailscale.com/stable/debian/trixie.noarmor.gpg"
 TS_KEY_FPR = "2596A99EAAB33821893C0A79458CA832957F5868"
-TS_KEYRING = "/usr/share/keyrings/tailscale-archive-keyring.gpg"
-TS_LIST = "/etc/apt/sources.list.d/tailscale.list"
+TS_KEYRING = "/usr/share/keyrings/soyos-always-on-tailscale.gpg"
+TS_LIST = "/etc/apt/sources.list.d/soyos-always-on-tailscale.list"
 TS_REPO_LINE = f"deb [signed-by={TS_KEYRING}] https://pkgs.tailscale.com/stable/debian trixie main\n"
 
-ITEMS = ("firewall", "autoupdate", "lid", "sleep", "services", "temp", "battery", "tailscale")
+ITEMS = ("firewall", "autoupdate", "lid", "sleep", "temp", "battery", "tailscale")
 NAMES = {
-    "firewall": "방화벽 (들어오는 연결 차단)",
+    "firewall": "방화벽 (들어오는 연결 차단, Tailscale은 허용)",
     "autoupdate": "보안 업데이트 자동 설치",
     "lid": "뚜껑 닫아도 켜 두기",
     "sleep": "절전 막기",
-    "services": "서버 프로그램 자동 시작·재시작",
     "temp": "온도 감시",
     "battery": f"배터리 충전 상한 {BATTERY_LIMIT}%",
     "tailscale": "Tailscale (밖에서 접속)",
 }
 DEFAULT_CHOSEN = ["firewall", "autoupdate"]       # 모든 SOYOS 설치에서 기본으로 켜짐
-ALWAYS_ON = ["lid", "sleep", "services", "temp", "battery"]
+ALWAYS_ON = ["lid", "sleep", "temp", "battery"]   # 설치 중 "예"·[상시 가동으로 바꾸기]
+REVERTABLE = ("firewall", "autoupdate", "lid", "sleep", "temp", "battery")   # Tailscale은 [지우기]로만
 
 OFFLINE = False   # 설치기 chroot 안: systemd가 돌지 않으므로 파일로만 바꾼다
 ENV = dict(os.environ, LC_ALL="C.UTF-8", LANG="C.UTF-8",
@@ -94,7 +105,7 @@ def say(msg):
 
 
 def run(cmd, check=True, **kw):
-    r = subprocess.run(cmd, capture_output=True, text=True, env=ENV, **kw)
+    r = subprocess.run(cmd, capture_output=True, text=True, env=kw.pop("env", ENV), **kw)
     if check and r.returncode != 0:
         raise Fail(f"{' '.join(cmd)} 실패: {(r.stderr or r.stdout).strip()[-300:]}")
     return r
@@ -151,20 +162,25 @@ def read_json(path, default):
         return default
 
 
-def write_json(path, data):
+def write_file(path, text, mode=0o644):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-    os.chmod(tmp, 0o644)
+        f.write(text)
+    os.chmod(tmp, mode)
     os.replace(tmp, path)
 
 
-def write_file(path, text, mode=0o644):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        f.write(text)
-    os.chmod(path, mode)
+def write_json(path, data):
+    write_file(path, json.dumps(data, ensure_ascii=False, indent=1) + "\n")
+
+
+def read_text(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return None
 
 
 def remove(path):
@@ -185,12 +201,21 @@ def set_chosen(item, on):
     write_json(CHOSEN, [i for i in ITEMS if i in c])
 
 
+def write_trace():
+    """흔적 파일. 도우미가 지금 맡고 있는 것을 한 줄에 하나씩. 맡은 것이 없으면 파일을 지운다.
+    방화벽·보안 자동 업데이트는 모든 SOYOS의 기본이라 흔적에 넣지 않는다."""
+    items = [i for i in TRACE_ITEMS if i in chosen()]
+    if not items:
+        remove(TRACE)
+        return
+    write_file(TRACE, "# SOYOS 상시 가동 도우미가 맡고 있는 것. SOYOS만 쓰고, 다른 프로그램은 읽기만 한다.\n"
+                      "# 형식: ROADMAP.md \"상시 가동 도우미\" → 다른 프로그램과의 약속\n"
+               + "".join(i + "\n" for i in items))
+
+
 def human_users():
-    users = []
-    for p in pwd.getpwall():
-        if 1000 <= p.pw_uid < 60000 and not p.pw_shell.endswith(("nologin", "false")):
-            users.append(p.pw_name)
-    return users
+    return [p.pw_name for p in pwd.getpwall()
+            if 1000 <= p.pw_uid < 60000 and not p.pw_shell.endswith(("nologin", "false"))]
 
 
 def caller_user(explicit=None):
@@ -208,30 +233,29 @@ def caller_user(explicit=None):
 # ---------------------------------------------------------------- 방화벽
 
 def ufw_conf_enabled():
-    try:
-        with open("/etc/ufw/ufw.conf") as f:
-            return re.search(r"^ENABLED=yes", f.read(), re.M) is not None
-    except OSError:
-        return False
+    return re.search(r"^ENABLED=yes", read_text("/etc/ufw/ufw.conf") or "", re.M) is not None
 
 
 def ufw_default_input():
-    try:
-        with open("/etc/default/ufw") as f:
-            m = re.search(r'^DEFAULT_INPUT_POLICY="?(\w+)', f.read(), re.M)
-            return m.group(1) if m else ""
-    except OSError:
-        return ""
+    m = re.search(r'^DEFAULT_INPUT_POLICY="?(\w+)', read_text("/etc/default/ufw") or "", re.M)
+    return m.group(1) if m else ""
+
+
+def ufw_tailscale_allowed():
+    """tailscale0으로 들어오는 연결 허용(0300-soyos-protect 훅이 before.rules에 넣음). 관리자만 읽힘."""
+    if not is_root():
+        return None
+    return all("-i tailscale0 -j ACCEPT" in (read_text(f) or "")
+               for f in ("/etc/ufw/before.rules", "/etc/ufw/before6.rules"))
 
 
 def ufw_allowed_ports():
-    """관리자 권한일 때만 읽힌다. 열린 포트 목록(예: 8080/tcp)."""
+    """관리자 권한일 때만 읽힌다. 인터페이스 조건 없이 열린 포트 목록(예: 8080/tcp)."""
     if not is_root() or not systemd_running():
         return None
-    st = out(["ufw", "status"])
     ports = set()
-    for line in st.splitlines():
-        m = re.match(r"^(\d+(?::\d+)?(?:/(?:tcp|udp))?)\s+ALLOW", line)
+    for line in out(["ufw", "status"]).splitlines():
+        m = re.match(r"^(\d+(?::\d+)?(?:/(?:tcp|udp))?)\s+ALLOW", line)   # "… on tailscale0" 규칙은 빠진다
         if m:
             ports.add(m.group(1))
     return sorted(ports)
@@ -248,15 +272,17 @@ def firewall_on_now():
 
 
 def ssh_in_use():
-    st = out(["ss", "-Htn", "state", "established", "( sport = :22 )"])
-    return bool(st.strip())
+    return bool(out(["ss", "-Htn", "state", "established", "( sport = :22 )"]).strip())
+
+
+def set_ufw_conf(value):
+    conf = read_text("/etc/ufw/ufw.conf") or ""
+    write_file("/etc/ufw/ufw.conf", re.sub(r"^ENABLED=.*$", f"ENABLED={value}", conf, flags=re.M))
 
 
 def firewall_enable(allow_ssh=False):
     if not systemd_running():
-        conf = open("/etc/ufw/ufw.conf").read()
-        conf = re.sub(r"^ENABLED=.*$", "ENABLED=yes", conf, flags=re.M)
-        write_file("/etc/ufw/ufw.conf", conf)
+        set_ufw_conf("yes")
         systemctl("enable", "ufw.service")
         return
     if not firewall_on_now() and ssh_in_use() and "22/tcp" not in read_json(PORTS, []) and not allow_ssh:
@@ -270,10 +296,16 @@ def firewall_enable(allow_ssh=False):
 
 def firewall_disable():
     if not systemd_running():
-        conf = open("/etc/ufw/ufw.conf").read()
-        write_file("/etc/ufw/ufw.conf", re.sub(r"^ENABLED=.*$", "ENABLED=no", conf, flags=re.M))
+        set_ufw_conf("no")
         return
-    run(["ufw", "disable"])     # 규칙은 남겨 둔다
+    run(["ufw", "disable"])     # 규칙은 남겨 둔다(다른 프로그램이 넣은 규칙 포함)
+
+
+def close_our_ports():
+    """도우미가 연 포트만 닫는다(기록 ports.json에 있는 것). 다른 프로그램이 넣은 규칙은 그대로 둔다."""
+    for p in read_json(PORTS, []):
+        run(["ufw", "delete", "allow", p], check=False)
+    write_json(PORTS, [])
 
 
 # ---------------------------------------------------------------- 보안 자동 업데이트
@@ -281,8 +313,7 @@ def firewall_disable():
 def autoupdate_on_now():
     if os.path.exists(AUTOUPDATE_OFF):
         return False
-    st = out(["dpkg-query", "-W", "-f=${Status}", "unattended-upgrades"])
-    if "install ok installed" not in st:
+    if "install ok installed" not in out(["dpkg-query", "-W", "-f=${Status}", "unattended-upgrades"]):
         return False
     if 'APT::Periodic::Unattended-Upgrade "1"' not in out(["apt-config", "dump"]):
         return False
@@ -305,19 +336,12 @@ LID_TEXT = ("# SOYOS 상시 가동 도우미가 만든 파일. 지우면 원래�
             + "".join(f"{k}=ignore\n" for k in LID_KEYS))
 
 
-def lid_file_ok():
-    try:
-        return open(LID_CONF).read() == LID_TEXT
-    except OSError:
-        return False
-
-
 def lid_effective():
     if not systemd_running():
         return None
     r = out(["busctl", "get-property", "org.freedesktop.login1", "/org/freedesktop/login1",
              "org.freedesktop.login1.Manager", "HandleLidSwitch"])
-    m = re.match(r's "(\w[\w-]*)"', r)
+    m = re.match(r's "([\w-]+)"', r)
     return m.group(1) if m else None
 
 
@@ -340,112 +364,77 @@ def lid_disable():
 
 
 # ---------------------------------------------------------------- 절전
+# sleep.target 등을 mask하지 않고 이름이 붙은 설정 조각 하나로 막는다. 지우면 그대로 원래대로 돌아가고,
+# 다른 프로그램이 해 둔 mask는 건드리지 않는다. logind는 절전 요청 때마다 이 설정을 읽는다.
 
-def sleep_masked():
-    return {t: unit_enabled(t) == "masked" for t in SLEEP_TARGETS}
+SLEEP_TEXT = ("# SOYOS 상시 가동 도우미가 만든 파일. 지우면 절전·최대 절전이 다시 된다. 화면 끄기는 그대로 된다.\n"
+              "[Sleep]\n" + "".join(f"{k}=no\n" for k in SLEEP_KEYS))
+
+
+def sleep_effective():
+    if not systemd_running():
+        return None
+    r = out(["busctl", "call", "org.freedesktop.login1", "/org/freedesktop/login1",
+             "org.freedesktop.login1.Manager", "CanSuspend"])
+    m = re.match(r's "([\w-]+)"', r)
+    return m.group(1) if m else None
 
 
 def sleep_enable():
-    systemctl("mask", *SLEEP_TARGETS)
+    write_file(SLEEP_CONF, SLEEP_TEXT)
 
 
-def sleep_disable(only=SLEEP_TARGETS):
-    if only:
-        systemctl("unmask", *only)
+def sleep_disable():
+    remove(SLEEP_CONF)
 
 
-# ---------------------------------------------------------------- 서버 프로그램
+# ---------------------------------------------------------------- 다른 프로그램이 맡긴 감시 목록
 
-def linger_users():
-    return sorted(os.listdir("/var/lib/systemd/linger")) if os.path.isdir("/var/lib/systemd/linger") else []
-
-
-def set_linger(user, on):
-    if systemd_running():
-        run(["loginctl", "enable-linger" if on else "disable-linger", user], check=False)
-    path = f"/var/lib/systemd/linger/{user}"
-    if on and not os.path.exists(path):
-        os.makedirs("/var/lib/systemd/linger", exist_ok=True)
-        open(path, "w").close()
-    elif not on:
-        remove(path)
-
-
-def services_enable(user=None):
-    user = caller_user(user)
-    if user:
-        set_linger(user, True)
-    for name in read_json(SERVICES, {}):
-        systemctl("enable", "--now", SVC_PREFIX + name + ".service", check=False)
+def watch_entries():
+    """[(유닛 이름, 적힌 파일, 문제)]. 폴더 안의 *.conf만, 파일 이름 순서. 읽기만 한다."""
+    entries, seen = [], set()
+    for f in sorted(glob.glob(os.path.join(WATCH_DIR, "*.conf"))):
+        text = read_text(f)
+        name = os.path.basename(f)
+        if text is None:
+            entries.append((name, name, "파일을 읽지 못했습니다."))
+            continue
+        for line in text.splitlines():
+            unit = line.strip()
+            if not unit or unit.startswith("#"):
+                continue
+            if not UNIT_RE.match(unit):
+                entries.append((unit, name, "서비스 이름 형식이 아닙니다."))
+            elif unit not in seen:
+                seen.add(unit)
+                entries.append((unit, name, ""))
+    return entries
 
 
-def services_disable(linger):
-    """등록한 서버 프로그램을 모두 지우고, 도우미가 켠 linger를 끈다."""
-    for name in list(read_json(SERVICES, {})):
-        service_remove(name, quiet=True)
-    for u in linger:
-        set_linger(u, False)
-
-
-NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
-
-
-def service_add(name, command, user=None):
-    if not NAME_RE.match(name):
-        raise Fail("이름은 영어 소문자·숫자·- 로 32자까지입니다 (예: minecraft-server).", 2)
-    command = command.strip()
-    if not command or "\n" in command:
-        raise Fail("실행할 명령이 비었거나 여러 줄입니다.", 2)
-    user = caller_user(user)
-    if not user:
-        raise Fail("프로그램을 돌릴 사용자를 찾지 못했습니다.", 2)
-    pw = pwd.getpwnam(user)
-    script = os.path.join(SVC_DIR, name + ".sh")
-    write_file(script, "#!/bin/sh\n# SOYOS 상시 가동 도우미가 등록한 서버 프로그램. 도우미에서 지우면 함께 지워진다.\n"
-                       f"{command}\n", 0o755)
-    unit = SVC_PREFIX + name + ".service"
-    write_file(os.path.join(UNIT_DIR, unit), f"""# SOYOS 상시 가동 도우미가 만든 파일
-[Unit]
-Description=SOYOS 서버 프로그램: {name}
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-User={user}
-WorkingDirectory={pw.pw_dir}
-Environment=HOME={pw.pw_dir}
-ExecStart={script}
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-""")
-    if systemd_running():
-        run(["systemctl", "daemon-reload"])
-    svcs = read_json(SERVICES, {})
-    svcs[name] = {"command": command, "user": user}
-    write_json(SERVICES, svcs)
-    if "services" not in chosen():
-        enable_item("services", user=user)
-    systemctl("enable", "--now", unit)
-    if systemd_running():
-        run(["systemctl", "restart", unit])     # 같은 이름으로 다시 등록했을 때 새 명령으로
-
-
-def service_remove(name, quiet=False):
-    svcs = read_json(SERVICES, {})
-    if name not in svcs and not quiet:
-        raise Fail(f"등록된 서버 프로그램이 아닙니다: {name}", 2)
-    unit = SVC_PREFIX + name + ".service"
-    systemctl("disable", "--now", unit, check=False)
-    remove(os.path.join(UNIT_DIR, unit))
-    remove(os.path.join(SVC_DIR, name + ".sh"))
-    svcs.pop(name, None)
-    write_json(SERVICES, svcs)
-    if systemd_running():
-        run(["systemctl", "daemon-reload"], check=False)
-        run(["systemctl", "reset-failed", unit], check=False)
+def watch_rows():
+    entries = watch_entries()
+    if not entries:
+        return [{"id": "watch", "name": "감시하는 서비스", "state": "na", "kind": "watch",
+                 "detail": f"해당 없음 ({WATCH_DIR}에 등록된 서비스가 없음)", "reason": "",
+                 "chosen": False, "revertable": False}]
+    rows = []
+    for unit, src, problem in entries:
+        r = {"id": "watch:" + unit, "name": f"서비스 켜짐: {unit}", "kind": "watch", "reason": "",
+             "detail": f"감시 목록 {src}", "chosen": False, "revertable": False}
+        if problem:
+            r.update(state="fail", reason=problem)
+        elif not systemd_running():
+            r.update(state="na", detail=r["detail"] + " · 컴퓨터를 켠 뒤에 확인")
+        else:
+            st = unit_active(unit)
+            if st == "active":
+                r.update(state="ok")
+            else:
+                load = out(["systemctl", "show", "-P", "LoadState", unit])
+                why = "이 서비스가 설치되어 있지 않습니다." if load == "not-found" else f"켜져 있지 않습니다(상태: {st})."
+                r.update(state="fail", reason=why)
+        rows.append(r)
+    return rows
 
 
 # ---------------------------------------------------------------- 온도
@@ -475,10 +464,9 @@ def read_temps():
 
 def notify_users(title, body):
     for bus in glob.glob("/run/user/*/bus"):
-        uid = int(bus.split("/")[3])
         try:
-            user = pwd.getpwuid(uid).pw_name
-        except KeyError:
+            user = pwd.getpwuid(int(bus.split("/")[3])).pw_name
+        except (KeyError, ValueError):
             continue
         run(["runuser", "-u", user, "--", "env", f"DBUS_SESSION_BUS_ADDRESS=unix:path={bus}",
              "notify-send", "-u", "critical", "-i", "dialog-warning", title, body], check=False)
@@ -493,7 +481,7 @@ def temp_check():
     level = "crit" if hot >= TEMP_CRIT else "warn" if hot >= TEMP_WARN else "ok"
     os.makedirs(RUN_DIR, exist_ok=True)
     last_path = os.path.join(RUN_DIR, "temp-level")
-    last = open(last_path).read().strip() if os.path.exists(last_path) else "ok"
+    last = (read_text(last_path) or "ok").strip()
     if level != last:
         if level == "crit":
             msg = f"온도 위험: {hot:.0f}°C ({name}). 기준 {TEMP_CRIT}°C. 통풍을 확인하세요."
@@ -504,8 +492,7 @@ def temp_check():
         else:
             msg = f"온도가 정상으로 돌아왔습니다: {hot:.0f}°C ({name})."
         print(msg)     # 저널(journalctl -u soyos-always-on-temp)에 남는다
-        with open(last_path, "w") as f:
-            f.write(level)
+        write_file(last_path, level)
 
 
 def temp_enable():
@@ -563,41 +550,47 @@ def tailscale_installed():
     return "install ok installed" in out(["dpkg-query", "-W", "-f=${Status}", "tailscale"])
 
 
-def tailscale_status():
-    if not tailscale_installed():
-        return None
-    try:
-        st = json.loads(out(["tailscale", "status", "--json"]) or "{}")
-    except ValueError:
-        st = {}
-    return st
+def other_tailscale_source():
+    """다른 프로그램(예: Tailscale 공식 설치 스크립트)이 이미 등록한 Tailscale 저장소가 있는지."""
+    for f in glob.glob("/etc/apt/sources.list.d/*"):
+        if f != TS_LIST and "pkgs.tailscale.com" in (read_text(f) or ""):
+            return f
+    return None
 
 
 def tailscale_install(user=None):
     if not systemd_running():
         raise Fail("Tailscale은 설치를 마치고 다시 켠 뒤에 설치합니다(인터넷 필요).", 1)
-    say("Tailscale 서명 키를 받는 중…")
-    with tempfile.TemporaryDirectory() as tmp:
-        key = os.path.join(tmp, "key.gpg")
-        run(["curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "--retry", "3", "-o", key, TS_KEY_URL])
-        os.makedirs(os.path.join(tmp, "gnupg"), mode=0o700)
-        r = run(["gpg", "--batch", "--with-colons", "--show-keys", key],
-                check=False, env=dict(ENV, GNUPGHOME=os.path.join(tmp, "gnupg")))
-        fprs = [l.split(":")[9] for l in r.stdout.splitlines() if l.startswith("fpr:")]
-        if not fprs or fprs[0] != TS_KEY_FPR:
-            raise Fail(f"서명 키 지문이 Tailscale이 공개한 값과 다릅니다: {fprs[0] if fprs else '없음'}", 3)
-        shutil.copy(key, TS_KEYRING)
-        os.chmod(TS_KEYRING, 0o644)
-    write_file(TS_LIST, "# SOYOS 상시 가동 도우미가 추가한 Tailscale 공식 저장소\n" + TS_REPO_LINE)
+    if tailscale_installed():
+        say("Tailscale이 이미 설치되어 있습니다. 그대로 씁니다.")
+        systemctl("enable", "--now", "tailscaled.service", check=False)
+        return
+    other = other_tailscale_source()
+    if other:
+        say(f"이미 등록된 Tailscale 저장소({other})를 그대로 씁니다.")
+        sources = other
+    else:
+        say("Tailscale 서명 키를 받는 중…")
+        with tempfile.TemporaryDirectory() as tmp:
+            key = os.path.join(tmp, "key.gpg")
+            run(["curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "--retry", "3", "-o", key, TS_KEY_URL])
+            os.makedirs(os.path.join(tmp, "gnupg"), mode=0o700)
+            r = run(["gpg", "--batch", "--with-colons", "--show-keys", key],
+                    check=False, env=dict(ENV, GNUPGHOME=os.path.join(tmp, "gnupg")))
+            fprs = [line.split(":")[9] for line in r.stdout.splitlines() if line.startswith("fpr:")]
+            if not fprs or fprs[0] != TS_KEY_FPR:
+                raise Fail(f"서명 키 지문이 Tailscale이 공개한 값과 다릅니다: {fprs[0] if fprs else '없음'}", 3)
+            shutil.copy(key, TS_KEYRING)
+            os.chmod(TS_KEYRING, 0o644)
+        write_file(TS_LIST, "# SOYOS 상시 가동 도우미가 추가한 Tailscale 공식 저장소\n" + TS_REPO_LINE)
+        sources = TS_LIST
     say("Tailscale 패키지 목록을 받는 중…")
     apt = ["apt-get", "-o", "DPkg::Lock::Timeout=300"]
-    run(apt + ["update", "-o", f"Dir::Etc::sourcelist={TS_LIST}", "-o", "Dir::Etc::sourceparts=-",
+    run(apt + ["update", "-o", f"Dir::Etc::sourcelist={sources}", "-o", "Dir::Etc::sourceparts=-",
                "-o", "APT::Get::List-Cleanup=0"])
     say("Tailscale을 설치하는 중…")
     run(apt + ["install", "-y", "tailscale"], env=dict(ENV, DEBIAN_FRONTEND="noninteractive"))
     systemctl("enable", "--now", "tailscaled.service", check=False)
-    if ufw_conf_enabled():
-        run(["ufw", "allow", "in", "on", "tailscale0"], check=False)
 
 
 def tailscale_up(user=None):
@@ -608,22 +601,21 @@ def tailscale_up(user=None):
     if user:
         cmd.append(f"--operator={user}")
     # 로그인 주소("https://login.tailscale.com/…")가 stderr로 나온다. 화면이 줄 단위로 읽어 보여 준다.
-    p = subprocess.Popen(cmd, stdout=sys.stderr, stderr=sys.stderr, env=ENV)
-    if p.wait() != 0:
+    if subprocess.run(cmd, stdout=sys.stderr, stderr=sys.stderr, env=ENV).returncode != 0:
         raise Fail("Tailscale 로그인을 마치지 못했습니다(10분 안에 로그인하지 않았거나 인터넷 연결 문제).", 1)
 
 
 def tailscale_remove():
-    if tailscale_installed():
-        run(["tailscale", "down"], check=False)
+    """[지우기]. 도우미가 설치한 경우에만 패키지를 지우고, 도우미 이름이 붙은 저장소·키만 지운다."""
+    b = read_json(os.path.join(BACKUP, "tailscale.json"), {"installed": True})
+    if tailscale_installed() and not b.get("installed", True):
         run(["apt-get", "-o", "DPkg::Lock::Timeout=300", "purge", "-y", "tailscale"],
             env=dict(ENV, DEBIAN_FRONTEND="noninteractive"))
-    if systemd_running() and shutil.which("ufw"):
-        run(["ufw", "delete", "allow", "in", "on", "tailscale0"], check=False)
+    elif tailscale_installed():
+        say("Tailscale은 도우미가 설치한 것이 아니라 그대로 둡니다(다른 프로그램이 쓰고 있을 수 있음).")
     remove(TS_LIST)
     remove(TS_KEYRING)
-    for f in glob.glob("/var/lib/apt/lists/pkgs.tailscale.com_*"):
-        remove(f)
+    remove(os.path.join(BACKUP, "tailscale.json"))
 
 
 # ---------------------------------------------------------------- 항목 켜기·끄기·되돌리기
@@ -636,11 +628,9 @@ def snapshot(item):
     elif item == "autoupdate":
         s["off_file"] = os.path.exists(AUTOUPDATE_OFF)
     elif item == "lid":
-        s["file"] = open(LID_CONF).read() if os.path.exists(LID_CONF) else None
+        s["file"] = read_text(LID_CONF)
     elif item == "sleep":
-        s["masked"] = sleep_masked()
-    elif item == "services":
-        s["linger"] = linger_users()
+        s["file"] = read_text(SLEEP_CONF)
     elif item == "temp":
         s["enabled"] = unit_enabled(TEMP_TIMER) == "enabled"
     elif item == "battery":
@@ -659,83 +649,58 @@ def keep_backup(item):
 
 def enable_item(item, user=None, allow_ssh=False):
     keep_backup(item)
-    if item == "firewall":
-        firewall_enable(allow_ssh)
-    elif item == "autoupdate":
-        autoupdate_enable()
-    elif item == "lid":
-        lid_enable()
-    elif item == "sleep":
-        sleep_enable()
-    elif item == "services":
-        services_enable(user)
-    elif item == "temp":
-        temp_enable()
-    elif item == "battery":
-        battery_enable()
-    elif item == "tailscale":
-        tailscale_install(user)
+    {"firewall": lambda: firewall_enable(allow_ssh), "autoupdate": autoupdate_enable, "lid": lid_enable,
+     "sleep": sleep_enable, "temp": temp_enable, "battery": battery_enable,
+     "tailscale": lambda: tailscale_install(user)}[item]()
     set_chosen(item, True)
+    write_trace()
 
 
 def disable_item(item):
-    keep_backup(item)
-    if item == "firewall":
-        firewall_disable()
-    elif item == "autoupdate":
-        autoupdate_disable()
-    elif item == "lid":
-        lid_disable()
-    elif item == "sleep":
-        sleep_disable()
-    elif item == "services":
-        b = read_json(os.path.join(BACKUP, "services.json"), {})
-        services_disable(linger=[u for u in linger_users() if u not in b.get("linger", [])])
-    elif item == "temp":
-        temp_disable()
-    elif item == "battery":
-        if battery_files():
-            battery_disable()
-    elif item == "tailscale":
+    if item == "tailscale":
         tailscale_remove()
+    else:
+        keep_backup(item)
+        {"firewall": firewall_disable, "autoupdate": autoupdate_disable, "lid": lid_disable,
+         "sleep": sleep_disable, "temp": temp_disable,
+         "battery": lambda: battery_files() and battery_disable()}[item]()
     set_chosen(item, False)
+    write_trace()
+
+
+def restore_file(path, text):
+    if text is None:
+        remove(path)
+    else:
+        write_file(path, text)
 
 
 def revert_item(item):
     path = os.path.join(BACKUP, item + ".json")
     b = read_json(path, None)
+    if item == "firewall":
+        close_our_ports()       # 도우미가 연 포트만
     if b is None:
         return False
     if item == "firewall":
-        for p in read_json(PORTS, []):      # 도우미가 연 포트를 닫는다
-            run(["ufw", "delete", "allow", p], check=False)
-        write_json(PORTS, [])
         (firewall_enable(allow_ssh=True) if b["on"] else firewall_disable())
     elif item == "autoupdate":
         (autoupdate_disable() if b["off_file"] else autoupdate_enable())
     elif item == "lid":
-        if b["file"] is None:
-            lid_disable()
-        else:
-            write_file(LID_CONF, b["file"])
-            reload_logind()
+        restore_file(LID_CONF, b["file"])
+        reload_logind()
     elif item == "sleep":
-        sleep_disable([t for t, m in b["masked"].items() if not m])
-    elif item == "services":
-        services_disable(linger=[u for u in linger_users() if u not in b["linger"]])
+        restore_file(SLEEP_CONF, b["file"])
     elif item == "temp":
         (temp_enable() if b["enabled"] else temp_disable())
-    elif item == "battery":
-        if battery_files():
-            if b["enabled"]:
-                systemctl("enable", BATTERY_SERVICE, check=False)
-            else:
-                battery_disable(b["values"])
-    elif item == "tailscale":
-        if not b["installed"]:
-            tailscale_remove()
+    elif item == "battery" and battery_files():
+        if b["enabled"]:
+            systemctl("enable", BATTERY_SERVICE, check=False)
+        else:
+            battery_disable(b["values"])
     set_chosen(item, b["chosen"])
     remove(path)
+    write_trace()
     return True
 
 
@@ -743,37 +708,38 @@ def revert_item(item):
 
 def row(item, state, detail="", reason=""):
     return {"id": item, "name": NAMES.get(item, item), "state": state, "detail": detail, "reason": reason,
-            "chosen": item in chosen(), "revertable": os.path.exists(os.path.join(BACKUP, item + ".json"))}
+            "kind": "item", "chosen": item in chosen(),
+            "revertable": item in REVERTABLE and os.path.exists(os.path.join(BACKUP, item + ".json"))}
 
 
 def check(item):
     c = item in chosen()
     if item == "firewall":
         on = firewall_on_now()
-        policy = ufw_default_input()
         ports = read_json(PORTS, [])
-        detail = "열린 포트: " + (", ".join(ports) if ports else "없음")
+        detail = "열린 포트: " + (", ".join(ports) if ports else "없음") + " · Tailscale(tailscale0)로 오는 연결 허용"
         if not c:
             return row(item, "na", "꺼져 있음" if not on else "켜져 있음(도우미가 켜지 않음)")
         if not on:
             return row(item, "fail", detail, "방화벽이 꺼져 있습니다.")
+        policy = ufw_default_input()
         if policy not in ("DROP", "REJECT"):
             return row(item, "fail", detail, f"들어오는 연결 기본값이 차단이 아닙니다({policy}).")
+        if ufw_tailscale_allowed() is False:
+            return row(item, "fail", detail, "Tailscale(tailscale0) 허용 규칙이 없습니다(/etc/ufw/before.rules).")
         actual = ufw_allowed_ports()
-        if actual is not None and sorted(actual) != sorted(ports):
-            return row(item, "fail", detail,
-                       "실제로 열린 포트가 목록과 다릅니다: " + (", ".join(actual) or "없음"))
+        if actual is not None and actual != sorted(ports):
+            return row(item, "fail", detail, "실제로 열린 포트가 목록과 다릅니다: " + (", ".join(actual) or "없음"))
         return row(item, "ok", detail)
     if item == "autoupdate":
-        on = autoupdate_on_now()
         if not c:
             return row(item, "na", "꺼져 있음")
-        return row(item, "ok", "데비안 보안 업데이트만, 다시 시작은 하지 않음") if on else \
+        return row(item, "ok", "데비안 보안 업데이트만, 다시 시작은 하지 않음") if autoupdate_on_now() else \
             row(item, "fail", "", "자동 업데이트 설정이나 타이머가 꺼져 있습니다.")
     if item == "lid":
         if not c:
             return row(item, "na", "켜지 않음")
-        if not lid_file_ok():
+        if read_text(LID_CONF) != LID_TEXT:
             return row(item, "fail", "", f"{LID_CONF}가 없거나 내용이 다릅니다.")
         eff = lid_effective()
         if eff is not None and eff != "ignore":
@@ -782,24 +748,12 @@ def check(item):
     if item == "sleep":
         if not c:
             return row(item, "na", "켜지 않음")
-        m = sleep_masked()
-        bad = [t for t, v in m.items() if not v]
-        return row(item, "fail", "", "막히지 않은 것: " + ", ".join(bad)) if bad else \
-            row(item, "ok", "절전·최대 절전을 막음 (화면은 꺼질 수 있음)")
-    if item == "services":
-        if not c:
-            return row(item, "na", "켜지 않음")
-        svcs = read_json(SERVICES, {})
-        states = {n: unit_active(SVC_PREFIX + n + ".service") for n in svcs}
-        detail = "등록: " + (", ".join(f"{n}({s or '?'})" for n, s in states.items()) if svcs else "없음")
-        lingered = linger_users()
-        detail += " · 로그인 없이 시작: " + (", ".join(lingered) if lingered else "없음")
-        bad = [n for n, s in states.items() if systemd_running() and s != "active"]
-        if bad:
-            return row(item, "fail", detail, "돌고 있지 않은 프로그램: " + ", ".join(bad))
-        if not lingered:
-            return row(item, "fail", detail, "로그인 없이 시작하기(linger)가 켜져 있지 않습니다.")
-        return row(item, "ok", detail)
+        if read_text(SLEEP_CONF) != SLEEP_TEXT:
+            return row(item, "fail", "", f"{SLEEP_CONF}가 없거나 내용이 다릅니다.")
+        eff = sleep_effective()
+        if eff not in (None, "na"):
+            return row(item, "fail", "", f"절전이 아직 가능합니다(CanSuspend={eff}).")
+        return row(item, "ok", "절전·최대 절전을 막음 (화면은 꺼질 수 있음)")
     if item == "temp":
         temps = read_temps()
         now = f"지금 {max(t[1] for t in temps):.0f}°C" if temps else "온도 센서를 찾지 못함"
@@ -812,26 +766,29 @@ def check(item):
             return row(item, "fail", detail, "감시 타이머가 돌고 있지 않습니다.")
         return row(item, "ok", detail)
     if item == "battery":
-        vals = battery_values()
         if not battery_files():
             return row(item, "na", "이 기계는 지원하지 않습니다")
-        now = ", ".join(f"{v}%" for v in vals.values())
+        vals = battery_values()
+        now = "지금 상한 " + ", ".join(f"{v}%" for v in vals.values())
         if not c:
-            return row(item, "na", f"지금 상한 {now}")
+            return row(item, "na", now)
         if any(v != BATTERY_LIMIT for v in vals.values()):
-            return row(item, "fail", f"지금 상한 {now}", f"상한이 {BATTERY_LIMIT}%가 아닙니다.")
+            return row(item, "fail", now, f"상한이 {BATTERY_LIMIT}%가 아닙니다.")
         if unit_enabled(BATTERY_SERVICE) != "enabled":
-            return row(item, "fail", f"지금 상한 {now}", "다시 켤 때 상한을 적용하는 서비스가 꺼져 있습니다.")
-        return row(item, "ok", f"지금 상한 {now}")
+            return row(item, "fail", now, "다시 켤 때 상한을 적용하는 서비스가 꺼져 있습니다.")
+        return row(item, "ok", now)
     if item == "tailscale":
-        st = tailscale_status()
-        if st is None:
+        if not tailscale_installed():
             return row(item, "na", "설치하지 않음")
-        state = st.get("BackendState", "")
-        if state == "Running":
+        try:
+            st = json.loads(out(["tailscale", "status", "--json"]) or "{}")
+        except ValueError:
+            st = {}
+        if st.get("BackendState") == "Running":
             ips = ", ".join((st.get("Self") or {}).get("TailscaleIPs") or [])
             return row(item, "ok", f"연결됨 {ips}".strip())
-        return row(item, "fail", f"상태: {state or '알 수 없음'}", "로그인이 필요합니다. [Tailscale 로그인]을 누르세요.")
+        return row(item, "fail", f"상태: {st.get('BackendState') or '알 수 없음'}",
+                   "로그인이 필요합니다. [로그인]을 누르세요.")
     raise Fail(f"모르는 항목: {item}", 2)
 
 
@@ -842,17 +799,23 @@ def status():
             items.append(check(i))
         except Exception as e:  # noqa: BLE001 — 한 줄이 깨져도 점검표는 보여 준다
             items.append(row(i, "fail", "", f"상태를 읽지 못했습니다: {e}"))
+    try:
+        items += watch_rows()
+    except Exception as e:  # noqa: BLE001
+        items.append({"id": "watch", "name": "감시하는 서비스", "state": "fail", "kind": "watch", "detail": "",
+                      "reason": f"감시 목록을 읽지 못했습니다: {e}", "chosen": False, "revertable": False})
     reboot = os.path.exists("/run/reboot-required") or os.path.exists("/var/run/reboot-required")
     return {"items": items, "reboot_required": reboot, "live": is_live(), "root": is_root(),
             "first_boot": os.path.exists(FIRST_BOOT), "battery_supported": bool(battery_files()),
-            "services": read_json(SERVICES, {}), "ports": read_json(PORTS, []),
+            "ports": read_json(PORTS, []), "trace": [l for l in (read_text(TRACE) or "").splitlines()
+                                                    if l and not l.startswith("#")],
             "temps": [[n, round(v, 1)] for n, v in read_temps()],
             "temp_warn": TEMP_WARN, "temp_crit": TEMP_CRIT}
 
 
 # ---------------------------------------------------------------- 설치기에서
 
-def install_time(answer, user):
+def install_time(answer):
     """설치된 시스템(chroot) 안에서. 무엇이 실패해도 설치를 멈추지 않는다."""
     global OFFLINE
     OFFLINE = True
@@ -863,7 +826,7 @@ def install_time(answer, user):
         if item == "battery" and not battery_files():
             continue
         try:
-            enable_item(item, user=user)
+            enable_item(item)
             say(f"상시 가동: {NAMES[item]} 적용")
         except Exception as e:  # noqa: BLE001
             say(f"상시 가동: {NAMES[item]} 적용 실패(설치는 계속): {e}")
@@ -893,22 +856,13 @@ def main(argv):
         return
     if cmd == "install-time":
         try:
-            install_time(rest[0] if rest else "no", user)
+            install_time(rest[0] if rest else "no")
         except Exception as e:  # noqa: BLE001
             say(f"상시 가동: 설치 중 적용 실패(설치는 계속): {e}")
         return
 
     if not is_root():
         raise Fail("관리자 권한이 필요합니다.", 1)
-    if is_live() and not allow_live and cmd not in ("temp-check", "battery-boot"):
-        raise Fail("체험 모드에서는 바꾸지 않습니다. SOYOS를 설치한 뒤에 쓰세요.", 5)
-
-    def items_of(names):
-        bad = [n for n in names if n not in ITEMS]
-        if bad or not names:
-            raise Fail("항목: " + " ".join(ITEMS), 2)
-        return names
-
     if cmd == "temp-check":
         temp_check()
         return
@@ -916,6 +870,14 @@ def main(argv):
         if battery_files():
             battery_write(BATTERY_LIMIT)
         return
+    if is_live() and not allow_live:
+        raise Fail("체험 모드에서는 바꾸지 않습니다. SOYOS를 설치한 뒤에 쓰세요.", 5)
+
+    def items_of(names, allowed=ITEMS):
+        if not names or any(n not in allowed for n in names):
+            raise Fail("항목: " + " ".join(allowed), 2)
+        return names
+
     if cmd == "apply":
         errors = []
         for item in ["firewall", "autoupdate"] + ALWAYS_ON:
@@ -936,18 +898,9 @@ def main(argv):
         for item in items_of(rest):
             disable_item(item)
     elif cmd == "revert":
-        names = list(ITEMS) if rest == ["all"] else items_of(rest)
-        # 서버 프로그램을 먼저 지우고 방화벽은 마지막에(포트 정리가 먼저)
-        for item in sorted(names, key=lambda i: i == "firewall"):
+        names = list(REVERTABLE) if rest == ["all"] else items_of(rest, REVERTABLE)
+        for item in sorted(names, key=lambda i: i == "firewall"):     # 방화벽은 마지막에
             revert_item(item)
-    elif cmd == "service-add":
-        if len(rest) < 2:
-            raise Fail("사용법: service-add 이름 명령", 2)
-        service_add(rest[0], " ".join(rest[1:]), user)
-    elif cmd == "service-remove":
-        if len(rest) != 1:
-            raise Fail("사용법: service-remove 이름", 2)
-        service_remove(rest[0])
     elif cmd in ("port-open", "port-close"):
         if len(rest) != 1 or not re.match(r"^\d{1,5}(/(tcp|udp))?$", rest[0]) \
                 or not 0 < int(rest[0].split("/")[0]) < 65536:
@@ -956,9 +909,11 @@ def main(argv):
         ports = read_json(PORTS, [])
         keep_backup("firewall")     # 되돌리기(방화벽)가 도우미가 연 포트를 닫는다
         if cmd == "port-open":
-            run(["ufw", "allow", spec])
+            run(["ufw", "allow", spec, "comment", UFW_COMMENT])
             ports = sorted(set(ports) | {spec})
         else:
+            if spec not in ports:
+                raise Fail(f"{spec}는 도우미가 연 포트가 아닙니다. 다른 프로그램이 연 규칙은 닫지 않습니다.", 2)
             run(["ufw", "delete", "allow", spec], check=False)
             ports = [p for p in ports if p != spec]
         write_json(PORTS, ports)
