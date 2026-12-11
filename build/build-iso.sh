@@ -42,6 +42,8 @@ cp -a "$REPO/live/config/." config/
 chmod +x config/hooks/normal/*.hook.chroot
 chmod +x config/includes.chroot/usr/bin/soyos-welcome
 chmod +x config/includes.chroot/usr/lib/soyos/soyos-app-installer
+chmod +x config/includes.chroot/usr/bin/soyos-always-on
+chmod +x config/includes.chroot/usr/libexec/soyos-always-on
 
 lb build 2>&1 | tee "$OUT/build.log"
 

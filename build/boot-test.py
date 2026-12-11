@@ -12,7 +12,12 @@ GitHub Actions(우분투 러너)가 ISO를 만든 뒤 부른다. 한 번 실행�
      DHCP 요청이 가상 랜에 나타나는지 본다. 커널·initramfs·live-boot·systemd를 지나
      사용자 공간까지 올라왔다는 뜻이다. (ISO에 시험용 장치를 넣지 않으려고 이 방법을 쓴다.)
   3. 바탕 화면: 화면이 검은 화면·글자 화면에서 밝은 바탕 화면으로 바뀌는지(화면 평균 밝기) 본다.
-화면 사진(menu.png, desktop.png 또는 final.png)과 QEMU 기록은 --out 폴더에 남긴다.
+  4. (--guest-test 폴더를 주었을 때만) ISO 안에서 시험: 그 폴더를 시험용 CD(이름 SOYOSTEST)로 붙여 두고,
+     바탕 화면에서 터미널을 열어(Ctrl+Alt+T, 안 되면 Alt+F2) 다음을 자판으로 입력한다.
+         sudo mount -o ro -L SOYOSTEST /mnt && sudo sh /mnt/run.sh
+     시험은 결과를 직렬 포트로 내보내고, 여기서는 serial.log에서 "SOYOS-TEST-RESULT: PASS"를 기다린다.
+     ISO에는 시험용 장치를 넣지 않는다. (상시 가동 도우미 시험: build/guest-tests/always-on)
+화면 사진(menu.png, desktop.png 또는 final.png, guest.png)과 QEMU·직렬 기록은 --out 폴더에 남긴다.
 """
 import argparse
 import json
@@ -88,6 +93,42 @@ def brightness(png):
     return float(r.stdout.strip())
 
 
+# 자판 입력: 글자 → QEMU 키 이름. 한국어 104키 배열도 영문·기호 자리는 미국식과 같다.
+KEYS = {" ": ["spc"], "-": ["minus"], "/": ["slash"], ".": ["dot"], "=": ["equal"], ";": ["semicolon"],
+        "&": ["shift", "7"], "_": ["shift", "minus"], ">": ["shift", "dot"], ":": ["shift", "semicolon"],
+        "|": ["shift", "backslash"], "'": ["apostrophe"], '"': ["shift", "apostrophe"]}
+
+
+def keys_for(ch):
+    if ch.isascii() and ch.isalpha():
+        return ["shift", ch.lower()] if ch.isupper() else [ch]
+    if ch.isdigit():
+        return [ch]
+    return KEYS[ch]
+
+
+def press(qmp, *names):
+    qmp.cmd("send-key", keys=[{"type": "qcode", "data": n} for n in names], **{"hold-time": 80})
+    time.sleep(0.12)
+
+
+def type_text(qmp, text):
+    for ch in text:
+        press(qmp, *keys_for(ch))
+
+
+def serial_text(path):
+    try:
+        return open(path, errors="replace").read()
+    except FileNotFoundError:
+        return ""
+
+
+def make_guest_cd(src, dst):
+    subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-V", "SOYOSTEST", "-r", "-J", "-o", dst, src],
+                   check=True)
+
+
 def dhcp_from_guest(pcap):
     """pcap 파일에서 손님(가상 PC)이 보낸 DHCP 요청을 찾는다. 찾으면 설명 문자열을 돌려준다."""
     try:
@@ -132,6 +173,59 @@ def dhcp_from_guest(pcap):
     return None
 
 
+GUEST_CMD = "sudo mount -o ro -L SOYOSTEST /mnt && sudo sh /mnt/run.sh"
+
+
+def guest_stage(qmp, proc, serial, timeout, screenshot, out):
+    """4단계: 바탕 화면에서 터미널을 열고 시험을 부른 뒤, 직렬 포트로 오는 결과를 기다린다."""
+    openers = [("Ctrl+Alt+T", lambda: press(qmp, "ctrl", "alt", "t")),
+               ("Alt+F2 → xfce4-terminal", lambda: (press(qmp, "esc"), press(qmp, "alt", "f2"), time.sleep(4),
+                                                    type_text(qmp, "xfce4-terminal"), press(qmp, "ret")))]
+    started = False
+    for how, open_terminal in openers:
+        open_terminal()
+        time.sleep(8)
+        type_text(qmp, GUEST_CMD)
+        press(qmp, "ret")
+        log(f"4단계: 터미널({how})에 시험 명령을 입력했습니다.")
+        try:
+            wait = time.time()
+            while time.time() - wait < 60:
+                time.sleep(3)
+                if "SOYOS-TEST-START" in serial_text(serial):
+                    started = True
+                    break
+        finally:
+            screenshot(os.path.join(out, "guest.png"))
+        if started:
+            break
+    if not started:
+        raise RuntimeError("ISO 안 시험이 시작되지 않았습니다(터미널을 열지 못했거나 시험용 CD를 붙이지 못함). "
+                           "guest.png를 보세요.")
+    start, shown = time.time(), 0
+    while time.time() - start < timeout:
+        time.sleep(5)
+        if proc.poll() is not None:
+            raise RuntimeError("QEMU가 먼저 꺼졌습니다. qemu.log를 보세요.")
+        lines = [l[len("SOYOS-TEST: "):] for l in serial_text(serial).splitlines() if l.startswith("SOYOS-TEST: ")]
+        for l in lines[shown:]:
+            log("  | " + l)
+        shown = len(lines)
+        result = [l for l in lines if l.startswith("SOYOS-TEST-RESULT:")]
+        if result:
+            screenshot(os.path.join(out, "guest.png"))
+            with open(os.path.join(out, "guest-test.log"), "w") as f:
+                f.write("\n".join(lines) + "\n")
+            if result[-1].endswith("PASS"):
+                log(f"4단계 통과: ISO 안 시험이 {time.time() - start:.0f}초 만에 모두 통과했습니다.")
+                return
+            raise RuntimeError("ISO 안 시험 실패. 위 기록이나 Artifacts의 guest-test.log·guest.png를 보세요.")
+        if int(time.time() - start) % 60 < 5:
+            screenshot(os.path.join(out, "guest.png"))
+    screenshot(os.path.join(out, "guest.png"))
+    raise RuntimeError(f"ISO 안 시험이 {timeout}초 안에 끝나지 않았습니다. guest.png를 보세요.")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--iso", required=True)
@@ -141,9 +235,12 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--menu-timeout", type=int, default=0, help="초. 0이면 KVM 유무로 정함")
     ap.add_argument("--boot-timeout", type=int, default=0, help="초. 0이면 KVM 유무로 정함")
+    ap.add_argument("--guest-test", help="ISO 안에서 돌릴 시험 폴더(run.sh가 있어야 함)")
+    ap.add_argument("--guest-timeout", type=int, default=1500, help="ISO 안 시험 시간 한도(초)")
+    ap.add_argument("--name", help="결과 폴더 이름(기본: 펌웨어-매체)")
     a = ap.parse_args()
 
-    name = f"{a.firmware}-{a.media}"
+    name = a.name or f"{a.firmware}-{a.media}"
     out = os.path.join(a.out, name)
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(out)
@@ -159,7 +256,7 @@ def main():
            "-machine", "q35,accel=kvm:tcg", "-m", "3072", "-smp", "2",
            "-display", "none", "-vga", "std",
            "-qmp", f"unix:{qmp_path},server=on,wait=off",
-           "-serial", f"file:{os.path.join(out, 'serial.log')}",
+           "-serial", f"file:{os.path.join(out, 'serial.log')}",  # ISO 안 시험이 결과를 여기로 보낸다
            "-netdev", "user,id=n0", "-device", "e1000,netdev=n0",
            "-object", f"filter-dump,id=f0,netdev=n0,file={pcap}"]
     if kvm:
@@ -176,6 +273,12 @@ def main():
     else:
         cmd += ["-drive", f"file={a.iso},media=cdrom,readonly=on,if=none,id=cd",
                 "-device", "ide-cd,drive=cd,bootindex=0"]
+    serial = os.path.join(out, "serial.log")
+    if a.guest_test:
+        guest_cd = os.path.join(out, "guest-test.iso")
+        make_guest_cd(a.guest_test, guest_cd)
+        cmd += ["-drive", f"file={guest_cd},media=cdrom,readonly=on,if=none,id=gt",
+                "-device", "ide-cd,drive=gt"]
 
     log("QEMU: " + " ".join(cmd))
     qlog = open(os.path.join(out, "qemu.log"), "w")
@@ -238,6 +341,9 @@ def main():
         time.sleep(15)
         screenshot(os.path.join(out, "desktop.png"))
         log(f"3단계 통과: 엔터 후 {time.time() - start:.0f}초 만에 바탕 화면이 보였습니다.")
+
+        if a.guest_test:
+            guest_stage(qmp, proc, serial, a.guest_timeout, screenshot, out)
         ok = True
     except Exception as e:  # noqa: BLE001
         log(f"실패 ({name}): {e}")

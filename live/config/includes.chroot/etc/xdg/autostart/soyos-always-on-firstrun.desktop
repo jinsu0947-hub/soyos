@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=SOYOS 상시 가동 도우미 (첫 로그인)
+Comment=설치 중 "집 서버처럼 항상 켜 두기"를 골랐을 때만, 첫 로그인에 한 번 점검표와 Tailscale 안내를 보여 줍니다
+Exec=soyos-always-on --first-run
+OnlyShowIn=XFCE;
+NoDisplay=true

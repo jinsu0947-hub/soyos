@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 뚜껑 닫기는 XFCE 전원 관리자가 아니라 systemd-logind가 처리하게 한다.
+     그래야 상시 가동 도우미의 "뚜껑 닫아도 켜 두기"(logind 설정)가 로그인 여부와 상관없이 하나로 적용된다.
+     도우미를 켜지 않은 컴퓨터는 logind 기본값대로 뚜껑을 닫으면 절전한다. (README.md "결정과 이유") -->
+<channel name="xfce4-power-manager" version="1.0">
+  <property name="xfce4-power-manager" type="empty">
+    <property name="logind-handle-lid-switch" type="bool" value="true"/>
+  </property>
+</channel>

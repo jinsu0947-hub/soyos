@@ -1,0 +1,44 @@
+#!/bin/sh
+# 모든 SOYOS에서 기본으로 켜는 보호 두 가지 (설치 중 질문·상시 가동 도우미와 상관없이).
+#   1. 방화벽(ufw): 들어오는 연결은 모두 막고, 나가는 연결은 허용한다.
+#      Tailscale 통로(tailscale0)로 들어오는 연결은 허용한다(내 Tailscale 기기끼리만 닿는 통로).
+#   2. 보안 업데이트 자동 설치(unattended-upgrades): 데비안 보안 저장소 것만, 자동 재시작 없음.
+# 설치기는 이 라이브 시스템을 그대로 복사하므로 설치된 시스템도 같은 상태로 시작한다.
+# 끄고 켜기·되돌리기는 상시 가동 도우미(/usr/libexec/soyos-always-on)가 한다.
+set -e
+
+# 1. 방화벽. chroot 안에서는 커널 규칙을 넣을 수 없으므로(ufw enable 불가) 설정 파일로 켜 두고,
+#    켤 때 ufw.service가 규칙을 올린다.
+sed -i 's/^ENABLED=.*/ENABLED=yes/' /etc/ufw/ufw.conf
+sed -i -e 's/^DEFAULT_INPUT_POLICY=.*/DEFAULT_INPUT_POLICY="DROP"/' \
+       -e 's/^DEFAULT_OUTPUT_POLICY=.*/DEFAULT_OUTPUT_POLICY="ACCEPT"/' \
+       -e 's/^DEFAULT_FORWARD_POLICY=.*/DEFAULT_FORWARD_POLICY="DROP"/' /etc/default/ufw
+# Tailscale 통로 허용. ufw allow는 chroot 안에서 커널 없이 돌지 않아 before.rules에 직접 넣는다
+# (ufw가 켜질 때 함께 올라간다. ufw status 목록에는 나오지 않는다). 루프백 허용 바로 다음 줄.
+for f in /etc/ufw/before.rules /etc/ufw/before6.rules; do
+    case "$f" in *6*) chain=ufw6-before-input ;; *) chain=ufw-before-input ;; esac
+    if ! grep -q -- "-A $chain -i tailscale0 -j ACCEPT" "$f"; then
+        sed -i "/^-A $chain -i lo -j ACCEPT\$/a # soyos: Tailscale(tailscale0)으로 들어오는 연결 허용\\n-A $chain -i tailscale0 -j ACCEPT" "$f"
+    fi
+    grep -q -- "-A $chain -i tailscale0 -j ACCEPT" "$f"
+done
+systemctl enable ufw.service
+# 나중에 ufw 패키지를 다시 설정할 때도 켜진 상태가 유지되게 debconf 답도 맞춘다.
+echo 'ufw ufw/enable boolean true' | debconf-set-selections
+grep -q '^ENABLED=yes' /etc/ufw/ufw.conf
+
+# 2. 보안 업데이트 자동 설치. 켜는 설정은 includes.chroot/etc/apt/apt.conf.d/20auto-upgrades,
+#    "보안 저장소 것만·자동 재시작 없음"은 51soyos-security-only에 있다. 결과가 그대로인지 확인만 한다.
+dump=$(apt-config dump)
+echo "$dump" | grep -q '^APT::Periodic::Unattended-Upgrade "1";'
+echo "$dump" | grep -q '^Unattended-Upgrade::Automatic-Reboot "false";'
+if echo "$dump" | grep '^Unattended-Upgrade::Origins-Pattern:: ' | grep -v 'label=Debian-Security'; then
+    echo "자동 업데이트 대상에 보안 저장소가 아닌 것이 있습니다(위 줄)." >&2
+    exit 1
+fi
+systemctl enable apt-daily.timer apt-daily-upgrade.timer
+
+# 3. 다른 프로그램이 "켜져 있는지 지켜봐 달라"고 서비스 이름을 적어 두는 감시 목록 폴더(빈 채로 둔다).
+#    다른 프로그램이 쓰고, SOYOS는 읽기만 한다. 형식: ROADMAP.md "상시 가동 도우미" → 다른 프로그램과의 약속
+mkdir -p /etc/soyos-always-on/watch.d
+chmod 755 /etc/soyos-always-on /etc/soyos-always-on/watch.d

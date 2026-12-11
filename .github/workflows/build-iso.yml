@@ -46,7 +46,7 @@ jobs:
       - name: 부팅 시험 준비 (QEMU)
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q qemu-system-x86 ovmf tesseract-ocr imagemagick
+          sudo apt-get install -y -q qemu-system-x86 ovmf tesseract-ocr imagemagick xorriso
           # 러너의 KVM을 쓸 수 있게 한다(없으면 느린 에뮬레이션으로 돈다).
           if [ -e /dev/kvm ]; then
             echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
@@ -67,6 +67,15 @@ jobs:
       - name: 부팅 시험 — UEFI, CD
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 build/boot-test.py --iso out/soyos-amd64.iso --firmware uefi --media cd --out boot-test
+
+      # 부팅한 ISO 안에서 상시 가동 도우미를 돌려 본다: 적용 → 점검표 → 되돌리기, 설치기 질문·적용 단계,
+      # 기본 보호(방화벽·보안 자동 업데이트), Tailscale 공식 저장소 설치(인터넷 필요).
+      # 무엇을 보는지는 build/guest-tests/always-on/test.py 맨 위에 있다. 실패하면 Releases에 올리지 않는다.
+      - name: 상시 가동 도우미 시험 (ISO 안에서, UEFI·USB)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: >-
+          python3 build/boot-test.py --iso out/soyos-amd64.iso --firmware uefi --media usb
+          --out boot-test --name always-on --guest-test build/guest-tests/always-on
 
       - name: 부팅 시험 화면 보관
         if: always()

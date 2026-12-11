@@ -61,6 +61,8 @@ ISO는 GitHub 서버가 만들어 Releases에 올린다. **내 PC에서 리눅�
    - **키보드** — 한국어 그대로. 다음.
    - **파티션** — 이 노트북에 SOYOS만 쓸 거면 **디스크 지우기**. 다음.
    - **사용자** — 이름, 컴퓨터 이름, 비밀번호. **비밀번호는 꼭 기억하자.** 프로그램을 설치할 때 묻는다.
+   - **상시 가동** — "이 컴퓨터를 집 서버처럼 항상 켜 두고 쓰시나요?" 보통은 **아니요**(기본값) 그대로 다음.
+     **예**를 고르면 뚜껑을 닫아도 꺼지지 않고 절전하지 않게 설치된다. 나중에 시작 메뉴 → **상시 가동 도우미**에서 바꿀 수 있다.
    - **요약** — 확인하고 **설치**.
 3. 10~30분 걸린다. 끝나면 **지금 다시 시작**에 체크하고 완료.
 4. 화면이 꺼지면 USB를 뽑는다. 켜지면 방금 만든 이름·비밀번호로 로그인.
@@ -73,6 +75,9 @@ ISO는 GitHub 서버가 만들어 Releases에 올린다. **내 PC에서 리눅�
 - **마인크래프트 런처** — Mojang 공식 배포처에서 설치.
 
 비밀번호를 물으면 설치 때 정한 비밀번호를 넣는다. 나중에는 **시작 메뉴 → 앱 설치 도우미**에서 다시 열 수 있다.
+
+설치 때 상시 가동에 **예**를 골랐다면 **상시 가동 도우미**도 한 번 뜬다. 점검표가 모두 ✔인지 보고,
+밖에서 이 컴퓨터에 접속하려면 **Tailscale → 설치 → 로그인**을 누른다.
 
 ### 알아 두면 좋은 것
 
@@ -88,7 +93,8 @@ ISO는 GitHub 서버가 만들어 Releases에 올린다. **내 PC에서 리눅�
 | 창을 왼쪽/오른쪽 절반으로 | 윈도+← / 윈도+→ |
 | 화면 캡처 | PrtSc |
 
-보안 업데이트는 자동으로 설치된다.
+보안 업데이트는 자동으로 설치된다(다시 시작은 직접). 방화벽이 켜져 있어 밖에서 들어오는 연결은 막힌다
+(Tailscale로 들어오는 연결은 허용). 바꾸려면 시작 메뉴 → **상시 가동 도우미**.
 
 ---
 
@@ -118,6 +124,9 @@ ISO는 GitHub 서버가 만들어 Releases에 올린다. **내 PC에서 리눅�
 - **부팅 시험:** ISO를 만든 뒤 GitHub 서버가 가상 PC(QEMU)로 **옛 BIOS·UEFI × USB·CD 네 가지**로 켜 본다.
   하나라도 부팅 메뉴나 라이브 시스템까지 가지 못하면 빌드가 실패하고 Releases에 올리지 않는다.
   각 시험의 화면 사진은 **Artifacts → boot-test**에 남는다(설치 과정은 시험하지 않는다).
+- **상시 가동 도우미 시험:** 이어서 같은 ISO를 한 번 더 켜고, 그 안에서 도우미의 적용 → 점검표 → 되돌리기,
+  설치기 질문·적용 단계, 기본 방화벽·자동 업데이트, Tailscale 설치를 자동으로 돌린다(ROADMAP.md "자동 시험").
+  기록은 **Artifacts → boot-test → always-on**의 `guest-test.log`·`guest.png`.
 - **실패하면:** Actions의 그 실행 화면 아래 **Artifacts → build-log**(빌드 실패)나 **boot-test**(부팅 시험 실패)를
   받아 전달하면 원인을 볼 수 있다.
 
@@ -245,9 +254,21 @@ ISO는 GitHub 서버가 만들어 Releases에 올린다. **내 PC에서 리눅�
 - 실제 설치는 고정된 주소만 받는 작은 관리자용 스크립트(`/usr/lib/soyos/soyos-app-installer`)가 하고,
   비밀번호 확인 창은 리눅스 표준 권한 확인(polkit)을 쓴다.
 
+### 상시 가동 도우미·방화벽·자동 업데이트
+
+- 노트북을 집 서버처럼 켜 두는 사람을 위한 **상시 가동 도우미**. 설치 중 질문 하나(기본 아니요)와 시작 메뉴의 도우미.
+  기능·약속(흔적 파일 `/var/lib/soyos-always-on/applied`, 감시 목록 `/etc/soyos-always-on/watch.d/*.conf`)·이유·남은 확인은
+  ROADMAP.md "상시 가동 도우미"에 모았다.
+- 질문 화면은 데비안 Calamares에 든 `packagechooser` 모듈로 만들고, 적용 단계(`soyos-always-on`, Python)는 무엇이 실패해도
+  설치를 멈추지 않는다. 설치 순서 전체는 `etc/calamares/settings.conf`(데비안 것 + 두 줄).
+- **방화벽(`ufw`)을 모든 SOYOS에서 켰다**: 들어오는 연결은 막고, Tailscale 통로(`tailscale0`)로 들어오는 것은 허용.
+- **보안 업데이트 자동 설치**(`unattended-upgrades`)를 켰다. 초보자는 업데이트를 따로 챙기지 않는다.
+  데비안 13 기본은 일반 갱신까지 자동 설치하므로 **보안 저장소 것만** 받게 좁혔다(`51soyos-security-only`). 자동 재시작은 하지 않는다.
+- XFCE 전원 관리자는 뚜껑 닫기를 systemd-logind에 맡긴다(모든 SOYOS). 도우미의 "뚜껑 닫아도 켜 두기"가 로그인 여부와 상관없이
+  한 설정으로 적용되게 하려는 것이다. 도우미를 켜지 않으면 logind 기본값대로 뚜껑을 닫으면 절전한다.
+
 ### 그 밖
 
-- **보안 업데이트 자동 설치**(`unattended-upgrades`)를 켰다. 초보자는 업데이트를 따로 챙기지 않는다.
 - 이번에 **만들지 않은 것**: 잠금 화면 위젯, [윈도 함께 깔기]. ROADMAP.md에 기록했다.
 - 라이선스는 VISION.md대로 아직 정하지 않았다.
 
@@ -267,6 +288,7 @@ live/config/
   hooks/normal/
     0100-soyos-locale…            한국어·서울·자판·Firefox 언어
     0200-soyos-desktop…           작업 표시줄 배치 적용, 윈도식 단축키
+    0300-soyos-protect…           방화벽(tailscale0 허용)·보안 자동 업데이트 기본 켜기, 감시 목록 빈 폴더
   includes.chroot/                ISO에 그대로 들어가는 파일
     etc/xdg/xfce4/panel/default.xml        작업 표시줄 배치
     etc/xdg/xfce4/xfconf/…/xsettings.xml  테마·아이콘·글꼴
@@ -276,4 +298,12 @@ live/config/
     etc/calamares/modules/packages.conf    설치 끝에 라이브 전용 패키지 지우기 (SOYOS에 없는 것은 건너뜀)
     usr/bin/soyos-welcome                  앱 설치 도우미 (화면)
     usr/lib/soyos/soyos-app-installer      앱 설치 도우미 (실제 설치, 관리자 권한)
+    usr/bin/soyos-always-on                상시 가동 도우미 (화면)
+    usr/libexec/soyos-always-on            상시 가동 도우미 (실제 설정, 관리자 권한·설치기)
+    usr/lib/systemd/system/soyos-always-on-*   온도 감시 타이머, 충전 상한 서비스 (기본 꺼짐)
+    etc/calamares/settings.conf            설치기 순서 (상시 가동 질문·적용 단계 추가)
+    etc/calamares/modules/soyos-always-on-question.conf   설치 중 질문
+    usr/lib/calamares/modules/soyos-always-on/   설치 직후 적용 단계 (실패해도 설치 계속)
+    etc/apt/apt.conf.d/51soyos-security-only    자동 업데이트는 보안 저장소만
+build/guest-tests/always-on/      부팅한 ISO 안에서 도는 상시 가동 도우미 시험
 ```

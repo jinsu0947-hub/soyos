@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Always-On Helper
+Name[ko]=상시 가동 도우미
+Comment=Keep this computer running like a home server
+Comment[ko]=이 컴퓨터를 집 서버처럼 항상 켜 두도록 설정합니다
+Exec=soyos-always-on
+Icon=computer
+Terminal=false
+Categories=System;Settings;
+Keywords=server;always;lid;sleep;firewall;tailscale;서버;뚜껑;절전;방화벽;상시;
