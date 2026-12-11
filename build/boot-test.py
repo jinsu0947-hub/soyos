@@ -11,7 +11,8 @@ GitHub Actions(우분투 러너)가 ISO를 만든 뒤 부른다. 한 번 실행�
   2. 라이브 시스템: 메뉴에서 엔터를 누른 뒤, 라이브 시스템의 NetworkManager가 보내는
      DHCP 요청이 가상 랜에 나타나는지 본다. 커널·initramfs·live-boot·systemd를 지나
      사용자 공간까지 올라왔다는 뜻이다. (ISO에 시험용 장치를 넣지 않으려고 이 방법을 쓴다.)
-화면 사진(menu.png, final.png)과 QEMU 기록은 --out 폴더에 남긴다.
+  3. 바탕 화면: 화면이 검은 화면·글자 화면에서 밝은 바탕 화면으로 바뀌는지(화면 평균 밝기) 본다.
+화면 사진(menu.png, desktop.png 또는 final.png)과 QEMU 기록은 --out 폴더에 남긴다.
 """
 import argparse
 import json
@@ -27,6 +28,8 @@ import time
 OVMF_CODE = "/usr/share/OVMF/OVMF_CODE_4M.fd"
 OVMF_VARS = "/usr/share/OVMF/OVMF_VARS_4M.fd"
 MENU_TEXT = re.compile(r"live\s*system", re.IGNORECASE)
+# 검은 화면은 0, 콘솔 글자 화면은 0.05쯤, XFCE 바탕 화면은 0.25쯤이었다(2026-12-11).
+DESKTOP_BRIGHTNESS = 0.15
 
 
 def log(msg):
@@ -77,6 +80,12 @@ def ocr(png):
     r = subprocess.run(["tesseract", big, "-", "--psm", "11"], capture_output=True, text=True)
     os.remove(big)
     return r.stdout
+
+
+def brightness(png):
+    r = subprocess.run(["convert", png, "-colorspace", "Gray", "-format", "%[fx:mean]", "info:"],
+                       check=True, capture_output=True, text=True)
+    return float(r.stdout.strip())
 
 
 def dhcp_from_guest(pcap):
@@ -213,9 +222,22 @@ def main():
             raise RuntimeError(f"엔터 후 {boot_timeout}초 안에 라이브 시스템이 네트워크를 켜지 않았습니다 "
                                "(DHCP 요청 없음). final.png를 보세요.")
         log(f"2단계 통과: {time.time() - start:.0f}초 만에 라이브 시스템이 올라왔습니다 ({found}).")
-        # 바탕 화면이 그려질 시간을 조금 주고 마지막 화면을 남긴다.
-        time.sleep(30)
-        screenshot(os.path.join(out, "final.png"))
+
+        # 3단계: 바탕 화면 (2단계와 같은 시간 한도 안에서)
+        level = 0.0
+        while time.time() - start < boot_timeout:
+            time.sleep(10)
+            level = brightness(screenshot())
+            if level >= DESKTOP_BRIGHTNESS:
+                break
+        else:
+            shutil.copy(shot, os.path.join(out, "final.png"))
+            raise RuntimeError(f"엔터 후 {boot_timeout}초 안에 바탕 화면이 보이지 않았습니다 "
+                               f"(화면 밝기 {level:.2f}). final.png를 보세요.")
+        # 작업 표시줄·아이콘이 다 그려질 시간을 조금 주고 남긴다.
+        time.sleep(15)
+        screenshot(os.path.join(out, "desktop.png"))
+        log(f"3단계 통과: 엔터 후 {time.time() - start:.0f}초 만에 바탕 화면이 보였습니다.")
         ok = True
     except Exception as e:  # noqa: BLE001
         log(f"실패 ({name}): {e}")

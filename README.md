@@ -194,6 +194,9 @@ ISO는 GitHub 서버가 만들어 Releases에 올린다. **내 PC에서 리눅�
 - 그래픽 설치기로, 초보자가 마우스로만 끝낼 수 있다. 데비안 공식 라이브 ISO도 이것을 쓴다.
 - 데비안 설정(`calamares-settings-debian`)을 그대로 쓰고, 지역 기본값만 미국/뉴욕 → **아시아/서울**로 바꿨다.
   설치 도중 인터넷 없이 부트로더를 깔 수 있도록 GRUB 패키지(BIOS용·UEFI용 모두)를 ISO 안에 담았다.
+- 설치 끝 무렵 라이브 전용 패키지를 지우는 단계(`packages.conf`)도 데비안 목록 그대로이되,
+  SOYOS에 깔지 않는 `live-task-localisation`·`live-task-recommended` 둘은 없어도 넘어가게(`try_remove`) 했다.
+  데비안 목록 그대로 두면 apt가 그 패키지를 찾지 못해 **설치가 마지막에 실패**한다(2026-12-11 시험에서 확인).
 - 텍스트 방식 데비안 설치기(debian-installer)는 넣지 않았다. 두 설치기가 있으면 초보자가 헷갈린다.
 
 ### 펌웨어: 노트북용 비자유 펌웨어 포함
@@ -268,6 +271,7 @@ live/config/
     etc/fonts/local.conf                   한글 글꼴 우선
     etc/skel/.config/fcitx5/               한글 입력기 기본 설정 (새 사용자마다 복사)
     etc/calamares/modules/locale.conf      설치기 기본 지역 = 서울
+    etc/calamares/modules/packages.conf    설치 끝에 라이브 전용 패키지 지우기 (SOYOS에 없는 것은 건너뜀)
     usr/bin/soyos-welcome                  앱 설치 도우미 (화면)
     usr/lib/soyos/soyos-app-installer      앱 설치 도우미 (실제 설치, 관리자 권한)
 ```
