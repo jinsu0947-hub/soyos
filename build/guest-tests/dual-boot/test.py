@@ -322,8 +322,8 @@ def main():
         assert WIN_MENU.search(cfg), "grub.cfg에 Windows 7 메뉴가 없다"
         assert mbr_has_grub(), f"{disk()} MBR에 GRUB이 없다(부트로더가 다른 곳에 깔림)"
         log(sh(["sfdisk", "-l", disk()], check=True).stdout)
-        out = sh(["blkid", "-o", "export", part(1)], check=True).stdout
-        assert "TYPE=ntfs" in out and "LABEL=System Reserved" in out, "윈도 칸이 바뀌었다"
+        fs = [sh(["blkid", "-o", "value", "-s", k, part(1)], check=True).stdout.strip() for k in ("TYPE", "LABEL")]
+        assert fs == ["ntfs", "System Reserved"], f"윈도 칸이 바뀌었다: {fs}"
         assert f"{part(1)}:Windows 7" in sh(["os-prober"], check=True).stdout, "설치 뒤 윈도7을 찾지 못함"
 
     @step("복구 명령(ROADMAP.md): 윈도 탐색을 끄고 MBR을 지운 뒤 다시 살리기")
