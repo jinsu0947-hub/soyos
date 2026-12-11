@@ -1,0 +1,10 @@
+# SOYOS 상시 가동 도우미가 켜고 끈다(기본은 꺼짐).
+[Unit]
+Description=SOYOS 온도 감시 (1분마다)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+
+[Install]
+WantedBy=timers.target

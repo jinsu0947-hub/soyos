@@ -69,6 +69,12 @@ amd64-microcode
 # --- 보안 업데이트 자동 설치 ---
 unattended-upgrades
 
+# --- 방화벽 (모든 SOYOS에서 기본으로 켜짐, 0300-soyos-protect 훅) ---
+ufw
+
+# --- 상시 가동 도우미 (온도 경고 알림) ---
+libnotify-bin
+
 # --- 앱 설치 도우미 ---
 python3-gi
 gir1.2-gtk-3.0

@@ -1,0 +1,9 @@
+// SOYOS: 자동으로 설치하는 것은 데비안 보안 저장소 것만. 다시 시작도 자동으로 하지 않는다.
+// 데비안 13 기본(50unattended-upgrades)은 일반 갱신(label=Debian)도 자동 설치하므로 목록을 비우고 다시 적는다.
+// 끄고 켜기는 상시 가동 도우미가 한다(52soyos-always-on-autoupdate-off). README.md "결정과 이유" → 그 밖
+#clear Unattended-Upgrade::Origins-Pattern;
+Unattended-Upgrade::Origins-Pattern {
+        "origin=Debian,codename=${distro_codename},label=Debian-Security";
+        "origin=Debian,codename=${distro_codename}-security,label=Debian-Security";
+};
+Unattended-Upgrade::Automatic-Reboot "false";

@@ -1,0 +1,8 @@
+# SOYOS 상시 가동 도우미: 온도를 한 번 읽고, 기준을 넘으면 알림을 띄우고 기록을 남긴다(읽기·알림만).
+# 기록 보기: journalctl -u soyos-always-on-temp
+[Unit]
+Description=SOYOS 온도 감시
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/soyos/soyos-always-on temp-check

@@ -1,0 +1,541 @@
+#!/usr/bin/python3
+"""SOYOS 상시 가동 도우미 (화면).
+
+노트북을 뚜껑 닫은 채 집 서버처럼 켜 두는 사람을 위한 도우미. 실제 설정은
+/usr/lib/soyos/soyos-always-on이 관리자 권한(pkexec)으로 바꾼다. 설계는 ROADMAP.md에 있다.
+
+  soyos-always-on               창을 연다 (시작 메뉴)
+  soyos-always-on --first-run   설치 중 "예"를 고른 시스템에서 첫 로그인 때 한 번만 연다
+  soyos-always-on --check       창을 만들어 보기만 하고 닫는다 (자동 시험용)
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+HELPER = "/usr/lib/soyos/soyos-always-on"
+CONF_DIR = os.path.join(GLib.get_user_config_dir(), "soyos")
+FIRST_DONE = os.path.join(CONF_DIR, "always-on-first-run-done")
+BIOS_FILE = os.path.join(CONF_DIR, "always-on-bios.json")
+
+# VISION.md 디자인: 평평함, 강조색 #FF8080, 강조색 위 글씨 #222222
+CSS = b"""
+.soyos-accent {
+    background-image: none; background-color: #FF8080; color: #222222;
+    border-radius: 0; border-color: #FF8080; box-shadow: none; text-shadow: none;
+}
+.soyos-accent:hover { background-color: #FF9999; }
+.soyos-accent:disabled { background-color: #F0F0F0; color: #888888; }
+.soyos-banner { background-color: #FF8080; color: #222222; padding: 10px; }
+.soyos-muted { color: #666666; }
+.soyos-error { color: #B00020; }
+.soyos-ok { color: #1B7F3B; }
+"""
+
+MARK = {"ok": "✔", "fail": "✖", "na": "―"}
+MARK_CLASS = {"ok": "soyos-ok", "fail": "soyos-error", "na": "soyos-muted"}
+SWITCHABLE = ("firewall", "autoupdate", "lid", "sleep", "services", "temp", "battery")
+
+ERRORS = {
+    126: "비밀번호 입력을 취소했습니다.",
+    127: "바꿀 권한이 없습니다. 관리자 계정으로 로그인했는지 확인하세요.",
+    3: "받은 파일이 공식 배포처의 것인지 확인하지 못해 멈췄습니다.",
+}
+
+BIOS = [
+    ("ac", "전원이 들어오면 자동 켜짐",
+     "정전 뒤 전기가 다시 들어오면 저절로 켜지게 합니다. 흔한 이름: AC Power Recovery, "
+     "Restore on AC Power Loss, Power On AC Attach. 보통 Power·Advanced·Configuration 화면에 있습니다."),
+    ("lid", "뚜껑 열면 켜짐 끄기",
+     "뚜껑을 열 때마다 저절로 켜지지 않게 합니다. 흔한 이름: Lid Open Power On, Flip to Boot, "
+     "Power On Lid Open. 보통 Power·Configuration 화면에 있습니다."),
+    ("wol", "Wake on LAN",
+     "같은 집 네트워크의 다른 기기가 이 컴퓨터를 켤 수 있게 합니다. 유선 랜이 있을 때만 쓸모 있습니다. "
+     "보통 Power·Advanced 화면에 있습니다."),
+    ("charge", "충전 상한 (BIOS에 있는 기계만)",
+     "배터리를 늘 100%로 두지 않게 합니다. 흔한 이름: Battery Charge Limit, Battery Care, "
+     "Primarily AC Use, Conservation Mode. 위 [배터리 충전 상한]이 \"지원하지 않음\"이면 여기서 켭니다."),
+    ("sleep", "절전 관련 옵션",
+     "Modern Standby·S0 Low Power Idle 같은 절전 설정이 있으면 기본값(또는 Linux/S3)으로 둡니다. "
+     "보통 Power·Advanced 화면에 있습니다."),
+]
+BIOS_HOW = ("BIOS 설정은 도우미가 바꾸지 않습니다. 컴퓨터를 켜자마자 F2 또는 Del을 여러 번 누르면 들어갈 수 있습니다"
+            "(제조사마다 F1·F10·Esc일 수도 있습니다). 직접 확인한 항목에 체크하세요.")
+
+
+def is_live():
+    if os.path.isdir("/run/live/medium"):
+        return True
+    try:
+        with open("/proc/cmdline") as f:
+            return "boot=live" in f.read().split()
+    except OSError:
+        return False
+
+
+def load_bios():
+    try:
+        with open(BIOS_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_bios(data):
+    os.makedirs(CONF_DIR, exist_ok=True)
+    with open(BIOS_FILE, "w") as f:
+        json.dump(data, f)
+
+
+def parse_status(stdout):
+    for line in reversed(stdout.strip().splitlines()):
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except ValueError:
+                pass
+    return None
+
+
+def label(text="", cls=None, wrap=True, markup=False, xalign=0):
+    lb = Gtk.Label(xalign=xalign)
+    lb.set_markup(text) if markup else lb.set_text(text)
+    lb.set_line_wrap(wrap)
+    if cls:
+        lb.get_style_context().add_class(cls)
+    return lb
+
+
+def heading(text):
+    return label(f"<b><big>{GLib.markup_escape_text(text)}</big></b>", markup=True)
+
+
+def accent(button):
+    button.get_style_context().add_class("soyos-accent")
+    return button
+
+
+class Window(Gtk.Window):
+    def __init__(self, first_run=False):
+        super().__init__(title="SOYOS 상시 가동 도우미")
+        self.set_default_size(760, 720)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_icon_name("computer")
+        self.busy = False
+        self.status = None
+        self.switches = {}
+        self.updating = False
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(outer)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        outer.pack_start(scroll, True, True, 0)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_border_width(20)
+        scroll.add(box)
+        self.box = box
+
+        box.pack_start(label("<big><b>상시 가동 도우미</b></big>", markup=True), False, False, 0)
+        box.pack_start(label(
+            "노트북을 뚜껑 닫은 채 집 서버처럼 켜 두고 쓸 때 필요한 설정을 한 번에 바꿉니다. "
+            "항목마다 따로 켜고 끌 수 있고, 언제든 바꾸기 전으로 되돌릴 수 있습니다. "
+            "설정을 바꿀 때 이 컴퓨터의 비밀번호를 묻습니다."), False, False, 0)
+
+        if first_run:
+            banner = label("설치할 때 \"집 서버처럼 항상 켜 두기\"를 골라 아래 설정을 적용했습니다. "
+                           "점검표를 확인하고, 밖에서 접속하려면 아래 [Tailscale]을 설치하세요(인터넷 필요). "
+                           "이 창은 한 번만 뜹니다. 나중에는 시작 메뉴 → [상시 가동 도우미]에서 엽니다.",
+                           cls="soyos-banner")
+            box.pack_start(banner, False, False, 0)
+
+        # --- 점검표 + 항목별 켜고 끄기
+        box.pack_start(Gtk.Separator(), False, False, 4)
+        box.pack_start(heading("점검표"), False, False, 0)
+        box.pack_start(label("✔ 적용됨   ✖ 안 됨(이유와 [다시 적용])   ― 해당 없음 또는 켜지 않음. "
+                             "오른쪽 스위치로 항목마다 켜고 끕니다.", cls="soyos-muted"), False, False, 0)
+        self.grid = Gtk.Grid(column_spacing=12, row_spacing=6)
+        box.pack_start(self.grid, False, False, 0)
+
+        actions = Gtk.Box(spacing=8)
+        self.apply_btn = accent(Gtk.Button(label="상시 가동으로 바꾸기"))
+        self.apply_btn.set_size_request(200, 40)
+        self.apply_btn.connect("clicked", lambda _b: self.helper(["apply"], "상시 가동으로 바꾸는 중…"))
+        self.revert_btn = Gtk.Button(label="전체 되돌리기")
+        self.revert_btn.connect("clicked", self.on_revert_all)
+        refresh = Gtk.Button(label="새로 고침")
+        refresh.connect("clicked", lambda _b: self.refresh())
+        actions.pack_start(self.apply_btn, False, False, 0)
+        actions.pack_start(self.revert_btn, False, False, 0)
+        actions.pack_end(refresh, False, False, 0)
+        box.pack_start(actions, False, False, 0)
+        self.spinner = Gtk.Spinner()
+        self.message = label("")
+        self.message.set_selectable(True)
+        msgbox = Gtk.Box(spacing=8)
+        msgbox.pack_start(self.spinner, False, False, 0)
+        msgbox.pack_start(self.message, True, True, 0)
+        box.pack_start(msgbox, False, False, 0)
+
+        # --- 서버 프로그램
+        box.pack_start(Gtk.Separator(), False, False, 4)
+        box.pack_start(heading("서버 프로그램"), False, False, 0)
+        box.pack_start(label("여기 등록한 프로그램은 로그인하지 않아도 켤 때 시작하고, 꺼지면 5초 뒤 다시 시작합니다. "
+                             "지금 로그인한 사용자 권한으로 돕니다. 예: 이름 minecraft-server, "
+                             "명령 java -jar /home/사용자/server/server.jar nogui", cls="soyos-muted"),
+                       False, False, 0)
+        self.svc_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        box.pack_start(self.svc_list, False, False, 0)
+        add = Gtk.Box(spacing=8)
+        self.svc_name = Gtk.Entry(placeholder_text="이름 (영어 소문자·숫자·-)")
+        self.svc_cmd = Gtk.Entry(placeholder_text="실행할 명령")
+        add_btn = Gtk.Button(label="등록")
+        add_btn.connect("clicked", self.on_service_add)
+        add.pack_start(self.svc_name, False, False, 0)
+        add.pack_start(self.svc_cmd, True, True, 0)
+        add.pack_start(add_btn, False, False, 0)
+        box.pack_start(add, False, False, 0)
+
+        # --- 방화벽 포트
+        box.pack_start(Gtk.Separator(), False, False, 4)
+        box.pack_start(heading("방화벽에 연 포트"), False, False, 0)
+        box.pack_start(label("방화벽은 밖에서 들어오는 연결을 모두 막습니다. 서버 프로그램이 쓰는 포트만 여기서 여세요. "
+                             "예: 마인크래프트 서버 25565/tcp, 웹 서버 8080/tcp. "
+                             "Tailscale로만 접속하면 포트를 열지 않아도 됩니다.", cls="soyos-muted"), False, False, 0)
+        self.port_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        box.pack_start(self.port_list, False, False, 0)
+        prow = Gtk.Box(spacing=8)
+        self.port_entry = Gtk.Entry(placeholder_text="예: 25565/tcp")
+        open_btn = Gtk.Button(label="열기")
+        open_btn.connect("clicked", self.on_port_open)
+        prow.pack_start(self.port_entry, False, False, 0)
+        prow.pack_start(open_btn, False, False, 0)
+        box.pack_start(prow, False, False, 0)
+
+        # --- Tailscale
+        box.pack_start(Gtk.Separator(), False, False, 4)
+        box.pack_start(heading("Tailscale — 밖에서 이 컴퓨터에 접속하기"), False, False, 0)
+        box.pack_start(label(
+            "Tailscale을 쓰면 공유기 설정이나 포트 열기 없이, 내 다른 기기에서만 이 컴퓨터에 접속할 수 있습니다. "
+            "[설치]를 누르면 Tailscale 공식 저장소(pkgs.tailscale.com)를 등록하고 서명을 확인한 뒤 설치합니다. "
+            "그다음 [로그인]을 누르고 나오는 주소를 열어 Tailscale 계정으로 로그인하세요."), False, False, 0)
+        box.pack_start(label("알림: Tailscale 프로그램은 오픈소스이지만, 계정과 연결을 조정하는 서버는 "
+                             "Tailscale 회사의 것입니다.", cls="soyos-muted"), False, False, 0)
+        trow = Gtk.Box(spacing=8)
+        self.ts_install = accent(Gtk.Button(label="설치"))
+        self.ts_install.connect("clicked", lambda _b: self.helper(
+            ["tailscale-install"], "Tailscale을 받아 설치하는 중입니다. 몇 분 걸릴 수 있습니다."))
+        self.ts_login = Gtk.Button(label="로그인")
+        self.ts_login.connect("clicked", self.on_tailscale_up)
+        self.ts_remove = Gtk.Button(label="지우기")
+        self.ts_remove.connect("clicked", lambda _b: self.helper(["disable", "tailscale"], "Tailscale을 지우는 중…"))
+        for b in (self.ts_install, self.ts_login, self.ts_remove):
+            b.set_no_show_all(True)     # 설치 여부에 따라 show_status가 보이고 숨긴다
+            trow.pack_start(b, False, False, 0)
+        box.pack_start(trow, False, False, 0)
+        self.ts_link = Gtk.LinkButton(uri="https://login.tailscale.com", label="")
+        self.ts_link.set_no_show_all(True)
+        self.ts_link.set_halign(Gtk.Align.START)
+        box.pack_start(self.ts_link, False, False, 0)
+
+        # --- BIOS
+        box.pack_start(Gtk.Separator(), False, False, 4)
+        box.pack_start(heading("BIOS 설정 안내"), False, False, 0)
+        box.pack_start(label(BIOS_HOW, cls="soyos-muted"), False, False, 0)
+        self.bios = load_bios()
+        for key, title, desc in BIOS:
+            cb = Gtk.CheckButton(label=title)
+            cb.set_active(bool(self.bios.get(key)))
+            cb.connect("toggled", self.on_bios, key)
+            box.pack_start(cb, False, False, 0)
+            d = label(desc, cls="soyos-muted")
+            d.set_margin_start(28)
+            box.pack_start(d, False, False, 0)
+
+        bottom = Gtk.Box(spacing=8)
+        bottom.set_border_width(12)
+        close = Gtk.Button(label="닫기")
+        close.connect("clicked", lambda _b: self.close())
+        bottom.pack_end(close, False, False, 0)
+        outer.pack_start(Gtk.Separator(), False, False, 0)
+        outer.pack_start(bottom, False, False, 0)
+
+        self.connect("destroy", Gtk.main_quit)
+        self.refresh()
+        GLib.timeout_add_seconds(10, self.tick)
+
+    # ---------------------------------------------------------- 상태 읽기·그리기
+
+    def refresh(self):
+        r = subprocess.run([HELPER, "status"], capture_output=True, text=True)
+        st = parse_status(r.stdout)
+        if st:
+            self.show_status(st)
+        else:
+            self.set_message("상태를 읽지 못했습니다: " + r.stderr.strip()[-300:], error=True)
+
+    def tick(self):
+        if not self.busy:
+            self.refresh()
+        return True
+
+    def show_status(self, st):
+        self.status = st
+        self.updating = True
+        for child in self.grid.get_children():
+            self.grid.remove(child)
+        rows = list(st["items"])
+        bios_all = all(self.bios.get(k) for k, _t, _d in BIOS)
+        rows.append({"id": "bios", "name": "BIOS 안내 확인", "state": "ok" if bios_all else "na",
+                     "detail": "모두 확인함" if bios_all else "아래 [BIOS 설정 안내]에서 직접 확인하고 체크",
+                     "reason": "", "chosen": False, "revertable": False})
+        rows.append({"id": "reboot", "name": "다시 시작 필요 여부",
+                     "state": "fail" if st["reboot_required"] else "ok",
+                     "detail": "" if st["reboot_required"] else "필요 없음",
+                     "reason": "업데이트를 마치려면 컴퓨터를 다시 시작하세요." if st["reboot_required"] else "",
+                     "chosen": False, "revertable": False})
+        for y, it in enumerate(rows):
+            mark = label(MARK[it["state"]], cls=MARK_CLASS[it["state"]], wrap=False)
+            self.grid.attach(mark, 0, y, 1, 1)
+            text = f"<b>{GLib.markup_escape_text(it['name'])}</b>"
+            if it.get("detail"):
+                text += "\n" + GLib.markup_escape_text(it["detail"])
+            if it["state"] == "fail" and it.get("reason"):
+                text += f"\n<span foreground='#B00020'>{GLib.markup_escape_text(it['reason'])}</span>"
+            info = label(text, markup=True)
+            info.set_hexpand(True)
+            self.grid.attach(info, 1, y, 1, 1)
+            col = 2
+            if it["state"] == "fail" and it["id"] in SWITCHABLE:
+                b = Gtk.Button(label="다시 적용")
+                b.connect("clicked", lambda _b, i=it["id"]: self.helper(["enable", i], "다시 적용하는 중…"))
+                b.set_valign(Gtk.Align.CENTER)
+                self.grid.attach(b, col, y, 1, 1)
+            col += 1
+            if it.get("revertable"):
+                b = Gtk.Button(label="되돌리기")
+                b.connect("clicked", lambda _b, i=it["id"]: self.helper(["revert", i], "되돌리는 중…"))
+                b.set_valign(Gtk.Align.CENTER)
+                self.grid.attach(b, col, y, 1, 1)
+            col += 1
+            if it["id"] in SWITCHABLE and not (it["id"] == "battery" and not st["battery_supported"]):
+                sw = Gtk.Switch()
+                sw.set_active(it["chosen"])
+                sw.set_valign(Gtk.Align.CENTER)
+                sw.connect("notify::active", self.on_switch, it["id"])
+                self.grid.attach(sw, col, y, 1, 1)
+        self.grid.show_all()
+
+        for child in self.svc_list.get_children():
+            self.svc_list.remove(child)
+        for name, svc in st["services"].items():
+            r = Gtk.Box(spacing=8)
+            r.pack_start(label(f"<b>{GLib.markup_escape_text(name)}</b>  "
+                               f"{GLib.markup_escape_text(svc['command'])}  "
+                               f"<span foreground='#666666'>({GLib.markup_escape_text(svc['user'])})</span>",
+                               markup=True), True, True, 0)
+            b = Gtk.Button(label="삭제")
+            b.connect("clicked", lambda _b, n=name: self.helper(["service-remove", n], "지우는 중…"))
+            r.pack_end(b, False, False, 0)
+            self.svc_list.pack_start(r, False, False, 0)
+        if not st["services"]:
+            self.svc_list.pack_start(label("등록한 프로그램이 없습니다.", cls="soyos-muted"), False, False, 0)
+        self.svc_list.show_all()
+
+        for child in self.port_list.get_children():
+            self.port_list.remove(child)
+        for p in st["ports"]:
+            r = Gtk.Box(spacing=8)
+            r.pack_start(label(p), True, True, 0)
+            b = Gtk.Button(label="닫기")
+            b.connect("clicked", lambda _b, s=p: self.helper(["port-close", s], "포트를 닫는 중…"))
+            r.pack_end(b, False, False, 0)
+            self.port_list.pack_start(r, False, False, 0)
+        if not st["ports"]:
+            self.port_list.pack_start(label("연 포트가 없습니다.", cls="soyos-muted"), False, False, 0)
+        self.port_list.show_all()
+
+        ts = next(i for i in st["items"] if i["id"] == "tailscale")
+        installed = ts["detail"] != "설치하지 않음"
+        self.ts_install.set_visible(not installed)
+        self.ts_login.set_visible(installed and ts["state"] != "ok")
+        self.ts_remove.set_visible(installed)
+        self.updating = False
+        self.set_sensitive_all(not self.busy)
+
+    # ---------------------------------------------------------- 관리자 권한으로 실행
+
+    def set_sensitive_all(self, on):
+        for w in (self.apply_btn, self.revert_btn, self.grid, self.svc_list, self.port_list,
+                  self.ts_install, self.ts_login, self.ts_remove):
+            w.set_sensitive(on)
+
+    def set_message(self, text, error=False):
+        self.message.set_text(text)
+        ctx = self.message.get_style_context()
+        (ctx.add_class if error else ctx.remove_class)("soyos-error")
+
+    def helper(self, args, doing, on_line=None, done=None):
+        if self.busy:
+            return
+        self.busy = True
+        self.set_sensitive_all(False)
+        self.spinner.start()
+        self.set_message(doing)
+
+        def work():
+            p = subprocess.Popen(["pkexec", HELPER] + args, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
+            err_lines = []
+
+            def read_err():
+                for line in p.stderr:
+                    err_lines.append(line)
+                    if on_line:
+                        GLib.idle_add(on_line, line)
+            t = threading.Thread(target=read_err, daemon=True)
+            t.start()
+            stdout = p.stdout.read()
+            p.wait()
+            t.join()
+            GLib.idle_add(self.finish, p.returncode, stdout, "".join(err_lines), args, done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def finish(self, code, stdout, stderr, args, done):
+        self.busy = False
+        self.spinner.stop()
+        st = parse_status(stdout)
+        if code == 4:
+            self.set_message("", error=False)
+            self.ask_ssh(args)
+        elif code == 0:
+            self.set_message("마쳤습니다." + (" 아래 점검표를 확인하세요." if args[0] in ("apply", "revert") else ""))
+        else:
+            msg = ERRORS.get(code, "바꾸지 못했습니다.")
+            detail = "\n".join(stderr.strip().splitlines()[-4:])
+            self.set_message(msg + (f"\n{detail}" if detail else ""), error=True)
+        if st:
+            self.show_status(st)
+        else:
+            self.refresh()
+        if done:
+            done(code)
+        return False
+
+    def ask_ssh(self, args):
+        d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                              buttons=Gtk.ButtonsType.YES_NO,
+                              text="지금 SSH로 이 컴퓨터에 접속한 사람이 있습니다.")
+        d.format_secondary_text("방화벽을 켜면 그 연결이 끊깁니다. SSH 포트(22/tcp)를 먼저 열고 방화벽을 켤까요?")
+        answer = d.run()
+        d.destroy()
+        if answer == Gtk.ResponseType.YES:
+            self.helper(["port-open", "22/tcp"], "22/tcp를 여는 중…",
+                        done=lambda c: c == 0 and GLib.idle_add(lambda: self.helper(args, "다시 적용하는 중…")))
+
+    # ---------------------------------------------------------- 단추
+
+    def on_switch(self, sw, _pspec, item):
+        if self.updating:
+            return
+        on = sw.get_active()
+        self.helper(["enable" if on else "disable", item], "바꾸는 중…")
+
+    def on_revert_all(self, _b):
+        d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                              buttons=Gtk.ButtonsType.YES_NO, text="도우미가 바꾼 것을 모두 되돌릴까요?")
+        d.format_secondary_text("등록한 서버 프로그램과 연 포트도 지워집니다. 방화벽·보안 자동 업데이트는 "
+                                "도우미가 바꾸기 전 상태(보통 켜짐)로 돌아갑니다.")
+        answer = d.run()
+        d.destroy()
+        if answer == Gtk.ResponseType.YES:
+            self.helper(["revert", "all"], "되돌리는 중…")
+
+    def on_service_add(self, _b):
+        name, cmd = self.svc_name.get_text().strip(), self.svc_cmd.get_text().strip()
+        if not re.match(r"^[a-z0-9][a-z0-9-]{0,31}$", name) or not cmd:
+            self.set_message("이름은 영어 소문자·숫자·- 로 32자까지, 명령은 비우면 안 됩니다.", error=True)
+            return
+
+        def done(code):
+            if code == 0:
+                self.svc_name.set_text("")
+                self.svc_cmd.set_text("")
+        self.helper(["service-add", name, cmd], "등록하는 중…", done=done)
+
+    def on_port_open(self, _b):
+        spec = self.port_entry.get_text().strip()
+        if not re.match(r"^\d{1,5}(/(tcp|udp))?$", spec):
+            self.set_message("포트는 숫자이고 /tcp나 /udp를 붙일 수 있습니다. 예: 25565/tcp", error=True)
+            return
+        self.helper(["port-open", spec], "포트를 여는 중…",
+                    done=lambda c: c == 0 and self.port_entry.set_text(""))
+
+    def on_tailscale_up(self, _b):
+        def line(text):
+            m = re.search(r"https://login\.tailscale\.com/\S+", text)
+            if m:
+                self.ts_link.set_uri(m.group(0))
+                self.ts_link.set_label("여기를 눌러 Tailscale에 로그인하세요: " + m.group(0))
+                self.ts_link.show()
+                self.set_message("브라우저에서 로그인을 마치면 이 창이 저절로 바뀝니다(10분 안에).")
+            return False
+
+        def done(code):
+            self.ts_link.hide()
+        self.helper(["tailscale-up"], "Tailscale 로그인 주소를 받는 중…", on_line=line, done=done)
+
+    def on_bios(self, cb, key):
+        self.bios[key] = cb.get_active()
+        save_bios(self.bios)
+        if self.status:
+            self.show_status(self.status)
+
+
+def live_notice():
+    d = Gtk.MessageDialog(message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.OK,
+                          text="상시 가동 도우미는 설치된 SOYOS에서만 씁니다.")
+    d.format_secondary_text("지금은 USB로 켠 체험 모드입니다. 바탕 화면의 [SOYOS 설치하기]로 설치한 뒤 여세요.")
+    d.run()
+    d.destroy()
+
+
+def main():
+    args = sys.argv[1:]
+    if "--first-run" in args:
+        if is_live() or os.path.exists(FIRST_DONE) or not os.path.exists("/var/lib/soyos-always-on/first-boot"):
+            return 0
+        os.makedirs(CONF_DIR, exist_ok=True)
+        open(FIRST_DONE, "w").close()
+
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    if "--check" in args:
+        w = Window()
+        w.show_all()
+        GLib.timeout_add_seconds(3, Gtk.main_quit)
+        Gtk.main()
+        ok = w.status is not None and len(w.grid.get_children()) > 0
+        print("화면 만들기: " + ("성공" if ok else "실패"))
+        return 0 if ok else 1
+    if is_live():
+        live_notice()
+        return 0
+    Window(first_run="--first-run" in args).show_all()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
