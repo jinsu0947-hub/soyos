@@ -102,12 +102,14 @@ def active_value(path, key):
 # ------------------------------------------------------------ Calamares 설정·Python 단계
 
 def load_conf(name):
-    """Calamares가 읽는 순서대로 설정 파일을 찾는다: /etc/calamares/modules → /usr/share/calamares/modules."""
+    """Calamares가 읽는 순서대로 설정 파일을 찾는다: /etc/calamares/modules → /usr/share/calamares/modules.
+    없으면 Calamares처럼 빈 설정으로 돌린다(Calamares 3.3.14 Module::loadConfigurationFile: 경고만 남김).
+    데비안 calamares 꾸러미는 기본 설정 파일을 깔지 않아, 예를 들어 grubcfg는 빈 설정(코드 안 기본값)으로 돈다."""
     for d in ("/etc/calamares/modules", "/usr/share/calamares/modules"):
         p = os.path.join(d, name + ".conf")
         if os.path.exists(p):
             return p, parse_yaml(open(p).read())
-    raise AssertionError(f"{name}.conf를 찾지 못함")
+    return "(없음 → 빈 설정)", {}
 
 
 def parse_yaml(text):
