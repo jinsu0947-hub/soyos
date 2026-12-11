@@ -66,6 +66,10 @@ bluez-firmware
 intel-microcode
 amd64-microcode
 
+# --- 하드웨어 확인 도구 (lspci, lsusb) ---
+pciutils
+usbutils
+
 # --- 보안 업데이트 자동 설치 ---
 unattended-upgrades
 
