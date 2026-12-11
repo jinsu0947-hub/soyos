@@ -1,12 +1,25 @@
 # ISO 안의 패키지 저장소(pool)에만 넣는 패키지. 라이브 시스템에는 깔리지 않는다.
 # 설치기(Calamares)가 설치 도중 인터넷 없이 여기서 부트로더를 꺼내 깐다.
-# (calamares-settings-debian의 calamares-bootloader-config / calamares-sources-media 참고)
-# grub-pc(옛 BIOS용)는 grub-efi-amd64와 서로 충돌해 한 목록에 못 넣는다. 지금은 UEFI만 담는다. (ROADMAP 참고)
-grub-pc-bin
+#   UEFI로 켠 PC: calamares-bootloader-config가 `apt-get install grub-efi`
+#   옛 BIOS로 켠 PC: 같은 스크립트가 `apt-get install grub-pc` (installer-bios.list.binary)
+# 이 파일은 UEFI용과 공통(디스크 암호화) 패키지다. 목록은 데비안 공식 live ISO를 만드는
+# live-build의 installer_debian-installer에 적힌 "required by Calamares" 목록을 따랐다.
+#
+# grub-pc는 grub-efi-amd64와 서로 충돌해 이 파일에 함께 넣으면 안 된다.
+# live-build(binary_package-lists)는 목록 파일 하나마다 apt-get을 따로 돌리므로,
+# 다른 파일에 두면 둘 다 pool에 들어간다. (README.md "결정과 이유" → 부팅)
 grub-efi
 grub-efi-amd64
+grub-efi-amd64-bin
 grub-efi-amd64-signed
+grub-efi-amd64-unsigned
+grub2-common
+efibootmgr
+mokutil
 shim-signed
+shim-signed-common
+shim-helpers-amd64-signed
+shim-unsigned
 cryptsetup
 cryptsetup-initramfs
 keyutils
